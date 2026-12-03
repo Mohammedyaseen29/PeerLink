@@ -318,7 +318,7 @@ export function RoomConnection({
                             <span>{isWaiting ? "Connecting…" : mode === "create" ? "Create room" : "Join room"}</span>
                         </button>
                         <p className="connect-form-footnote" role={isWaiting ? "status" : undefined}>
-                            {isWaiting ? "Finding your room…" : <><ShieldCheck size={14} aria-hidden="true" /> Files travel between your devices.</>}
+                            {isWaiting ? "Finding your room…" : <><ShieldCheck size={14} aria-hidden="true" /> Online rooms use a room service and may use an encrypted relay.</>}
                         </p>
                     </form>
                 </>

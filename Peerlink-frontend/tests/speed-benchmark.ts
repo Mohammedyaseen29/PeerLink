@@ -8,6 +8,7 @@ const lifecycleBtn = document.querySelector<HTMLButtonElement>('#lifecycle')!;
 const params = new URLSearchParams(location.search);
 const sizeMiB = Number(params.get('mib') ?? '32');
 const SIZE = Math.max(1, Number.isFinite(sizeMiB) ? sizeMiB : 32) * 1024 * 1024 + 123;
+const randomPattern = params.get('pattern') === 'random';
 const SEND_BUFFER_LIMIT = SEND_BUFFER_HIGH_WATER;
 const sendBufferLimitMiB = SEND_BUFFER_LIMIT / (1024 * 1024);
 let benchmarkBusy = false;
@@ -42,9 +43,21 @@ function channelPairs() {
     void Promise.all([...channels.values()].map(ch => new Promise<void>((res, rej) => { ch.addEventListener('open', () => res(), { once: true }); ch.addEventListener('error', () => rej(new Error('channel error'))); }))).catch(fail);
   });
 }
-function patternBlob(size: number) {
+function sourceBlock() {
   const block = new Uint8Array(1024 * 1024);
-  for (let i = 0; i < block.length; i++) block[i] = (i * 31 + (i >>> 8) * 17 + 91) & 255;
+  let seed = 0x12abcd34;
+  for (let i = 0; i < block.length; i++) {
+    if (randomPattern) {
+      seed ^= seed << 13;
+      seed ^= seed >>> 17;
+      seed ^= seed << 5;
+      block[i] = seed & 255;
+    } else block[i] = (i * 31 + (i >>> 8) * 17 + 91) & 255;
+  }
+  return block;
+}
+function patternBlob(size: number) {
+  const block = sourceBlock();
   const parts: BlobPart[] = [];
   for (let left = size; left > 0; left -= block.length) parts.push(left >= block.length ? block : block.slice(0, left));
   return new File(parts, `benchmark-${Math.floor(size / 1048576)}MiB-plus-123.bin`, { type: 'application/octet-stream' });
@@ -55,10 +68,11 @@ async function verify(id: string, expectedSize = SIZE) {
   const indices = await getChunkIndices(id);
   if (indices.length !== meta.totalChunks || indices.some((n, i) => n !== i)) throw new Error('Stored chunk index integrity failed');
   // TransferEngine checks SHA-256 for every chunk before commit; independently compare every persisted byte in bounded 1 MiB ranges.
+  const expected = sourceBlock();
   for (let start = 0; start < expectedSize; start += 1024 * 1024) {
     const end = Math.min(expectedSize - 1, start + 1024 * 1024 - 1);
     const bytes = new Uint8Array(await readFileRange(id, meta, start, end));
-    for (let j = 0; j < bytes.length; j++) { const n = start + j; const expected = ((n % 1048576) * 31 + ((n % 1048576) >>> 8) * 17 + 91) & 255; if (bytes[j] !== expected) throw new Error(`Stored content mismatch at byte ${n}`); }
+    for (let j = 0; j < bytes.length; j++) { if (bytes[j] !== expected[j]) throw new Error(`Stored content mismatch at byte ${start + j}`); }
   }
   return { chunks: indices.length, storedSize: meta.size, chunkSize: meta.chunkSize, allTransferChunksSha256Verified: true, allStoredBytesCompared: true };
 }
@@ -66,6 +80,11 @@ async function runEngine() {
   output.textContent = '';
   const pairs = await channelPairs();
   const [dataA, dataB] = pairs.data;
+  let wireBytes = 0, compressedFrames = 0;
+  dataB.addEventListener('message', ({ data }) => {
+    wireBytes += data.byteLength;
+    if (new DataView(data).getUint16(0, true) & 0x8000) compressedFrames++;
+  });
   const [controlA, controlB] = pairs.control;
   const id = `bench_${crypto.randomUUID().replaceAll('-', '')}`;
   let storedId = '';
@@ -87,7 +106,7 @@ async function runEngine() {
     const workerCleanup = sender.metrics.activeWorkers === 0 && sender.metrics.pendingReads === 0;
     const boundedReceive = receiver.metrics.peakReceiveBytes <= 8 * 1024 * 1024;
     const boundedSend = sender.metrics.peakBufferedBytes <= SEND_BUFFER_LIMIT;
-    log({ result: 'complete', sizeBytes: SIZE, sizeMiBPlus123: sizeMiB, sendBufferLimitMiB, elapsedSeconds: +elapsed.toFixed(2), meanMiBps: +(SIZE/1048576/elapsed).toFixed(2), maxMessageSize: pairs.maxMessageSize, integrity,
+    log({ result: 'complete', pattern: randomPattern ? 'random' : 'patterned', wireBytes, compressedFrames, sizeBytes: SIZE, sizeMiBPlus123: sizeMiB, sendBufferLimitMiB, elapsedSeconds: +elapsed.toFixed(2), meanMiBps: +(SIZE/1048576/elapsed).toFixed(2), maxMessageSize: pairs.maxMessageSize, integrity,
       workerCleanup, boundedReceive, boundedSend, passed: workerCleanup && boundedReceive && boundedSend && integrity.allStoredBytesCompared,
       sender: sender.metrics, receiver: receiver.metrics, userAgent: navigator.userAgent, memory: (performance as unknown as { memory?: { usedJSHeapSize: number; jsHeapSizeLimit: number } }).memory ?? null });
   } finally { clearInterval(timer); sender.dispose(); receiver.dispose(); dataA.close(); dataB.close(); controlA.close(); controlB.close(); pairs.close(); }

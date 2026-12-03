@@ -3,6 +3,7 @@ import { Clock, Eye, Pause, Play, RefreshCw, X } from "lucide-react";
 import type { QueuedFile } from "../types";
 import { formatBytes, formatTime, getFileMimeType, isPreviewable } from "../utils/helpers";
 import { FileThumbnail } from "./FileThumbnail";
+import { TransferCheckpoints } from "./TransferCheckpoints";
 import "./transfer-workspace.css";
 
 interface SendQueueProps {
@@ -88,10 +89,9 @@ export function SendQueue({ queue, onPause, onResume, onRetry, onRemove, onClear
                     <div className="queue-overall-stats">
                         {speed > 0 && <span>{formatBytes(speed)}/s</span>}
                         {eta !== Infinity && eta > 0 && <span><Clock size={13} aria-hidden="true" />{formatTime(eta)} left</span>}
-                        {sentCount === queue.length && <span className="queue-complete">Complete</span>}
                     </div>
                 </div>
-                <progress className="transfer-progress overall-progress" value={progress} max={100} aria-label="Overall sending progress" />
+                <TransferCheckpoints progress={progress} complete={sentCount === queue.length} label="Overall sending progress" />
             </div>
 
             <div className="queue-list">

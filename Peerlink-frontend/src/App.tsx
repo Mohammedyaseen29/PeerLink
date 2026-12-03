@@ -23,6 +23,7 @@ import { BrandMark } from "./components/BrandMark";
 import { isReceivedCopy } from "./utils/receivedFiles";
 import { useSavedRooms } from "./hooks/useSavedRooms";
 import { RecentRooms } from "./components/RecentRooms";
+import { DirectPairing } from "./components/DirectPairing";
 
 const NO_FILES: FileMetadata[] = [];
 
@@ -58,6 +59,7 @@ function getRoomStatusCopy(status: SignalingStatus, roomType: RoomType, canRetry
 }
 
 function App() {
+  const [pairingMode, setPairingMode] = useState<'direct' | 'online'>('direct');
   const [appUpdateReady, setAppUpdateReady] = useState(false);
   const serviceWorkerRegistration = useRef<ServiceWorkerRegistration | null>(null);
   const reloadAfterControlChange = useRef(false);
@@ -85,6 +87,7 @@ function App() {
     toast,
     setRoomId,
     join,
+    isDirectPair, startDirectPair, finishDirectPair,
     leaveRoom,
     retryConnection,
     retryPeerConnection,
@@ -375,7 +378,13 @@ function App() {
         </section> : <>
         <div className="handoff-grid">
           <div className="room-column">
-            <RoomConnection
+            {!inRoom && <div className="pairing-mode" role="group" aria-label="Connection method">
+              <button className="btn btn-secondary" aria-pressed={pairingMode === 'direct'} onClick={() => setPairingMode('direct')}>Direct pairing</button>
+              <button className="btn btn-secondary" aria-pressed={pairingMode === 'online'} onClick={() => setPairingMode('online')}>Online room</button>
+            </div>}
+            {isDirectPair || (!inRoom && pairingMode === 'direct') ? <DirectPairing key={connectionFormKey}
+              active={isDirectPair} connected={connected} failed={signalingStatus === 'unreachable'} start={startDirectPair}
+              finish={finishDirectPair} leave={() => { handleClosePreview(); leaveRoom(); }} /> : <RoomConnection
               key={connectionFormKey}
               roomId={roomId}
               onRoomIdChange={setRoomId}
@@ -393,7 +402,7 @@ function App() {
               roomType={roomType}
               generateRoomId={generateRoomId}
               avatar={settings.avatar}
-            />
+            />}
           </div>
           <div className="send-column">
             {showTransferControls ? <FileUploader onFilesSelect={handleFilesSelect} canSend={connected} /> : (
@@ -402,7 +411,7 @@ function App() {
           </div>
         </div>
         {!inRoom && <RecentRooms rooms={savedRooms.rooms} loading={savedRooms.loading} error={savedRooms.error} onRetry={() => void savedRooms.refresh()} onOpen={id => { handleClosePreview(); setSavedRoomId(id); }} />}
-        {inRoom && (!connected || signalingStatus === "offline") && (
+        {inRoom && !isDirectPair && (!connected || signalingStatus === "offline") && (
           <section className={"room-status workspace-room-status " + (connectionProblem ? "room-status-offline" : unsupportedBrowser ? "room-status-local" : "")} aria-label="Connection status">
             <div className="room-status-icon" aria-hidden="true"><RoomStatusIcon size={19} className={RoomStatusIcon === LoaderCircle ? "room-status-spinner" : undefined} /></div>
             <div className="room-status-copy" role="status" aria-live="polite">

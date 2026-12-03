@@ -9,6 +9,7 @@ import { createRemotePreviewUrl, MAX_PREVIEW_RANGE_BYTES, RangeBroker, type Prev
 import { getRecentDiagnostics, recordTransferDiagnostic } from '../transferDiagnostics';
 import { DEFAULT_ICE_SERVERS, parseIceServers, hasRelayServer, connectionFailureMessage, type FailedConnection } from '../connection/iceConfiguration';
 import { aggregateConnectionType, selectedIcePair, summarizeIcePaths, watchConnectionPath } from '../connection/connectionPath';
+import { localPairCode, parsePairCode } from '../connection/directPairing';
 
 export { getRecentDiagnostics } from '../transferDiagnostics';
 
@@ -378,10 +379,10 @@ export function useP2P() {
     // A room owns one signaling socket and one independent session per remote peer.
     const sessions = useRef(new Map<string, PeerSession>());
     const roomMembers = useRef(new Map<string, PeerMember>());
+    const directPair = useRef<AbortController | null>(null);
     const selfPeerIdRef = useRef('');
     const selectedPeerIdsRef = useRef<string[]>([]);
     const activeRecipientTransfers = useRef(new Set<string>());
-    const transferEngines = useRef(new Set<TransferEngine>());
     const aggregateMetrics = useRef({ peakBufferedBytes: 0, peakReceiveBytes: 0, receivedBytes: 0, sentBytes: 0,
         activeWorkers: 0, workerStarts: 0, pendingReads: 0, disposed: true, readAwaitMs: 0, readyWaitMs: 0,
         channelWaitMs: 0, creditWaitMs: 0, pausedWaitMs: 0, hashMs: 0, storageMs: 0, storedBatches: 0, storedChunks: 0,
@@ -389,16 +390,23 @@ export function useP2P() {
         bufferedLowWakeCount: 0, bufferedLowWakeBytes: 0, bufferedLowWakeEmptyCount: 0,
         creditWaits: 0, creditFallbackWakes: 0, receiveTimerFlushes: 0, receiveTimerFlushedChunks: 0,
         sendOperationErrors: 0, sendRetryWaitMs: 0 });
-    const syncAggregateMetrics = () => {
-        const values = [...transferEngines.current].map(transport => transport.metrics);
+    const retiredMetrics = useRef({ ...aggregateMetrics.current });
+    const syncAggregateMetrics = (retired?: TransferEngine) => {
+        const values = [...sessions.current.values()].flatMap(session => session.engine ? [session.engine.metrics] : []);
         const maxKeys = ['peakBufferedBytes', 'peakReceiveBytes'] as const;
         const sumKeys = ['receivedBytes', 'sentBytes', 'activeWorkers', 'workerStarts', 'pendingReads', 'readAwaitMs', 'readyWaitMs',
             'channelWaitMs', 'creditWaitMs', 'pausedWaitMs', 'hashMs', 'storageMs', 'storedBatches', 'storedChunks',
             'bufferedLowEvents', 'eventWaitWakes', 'fallbackWaitWakes', 'channelWaits', 'channelFallbackWakes', 'creditWaits', 'creditFallbackWakes',
             'bufferedLowWakeCount', 'bufferedLowWakeBytes', 'bufferedLowWakeEmptyCount',
             'receiveTimerFlushes', 'receiveTimerFlushedChunks', 'sendOperationErrors', 'sendRetryWaitMs'] as const;
-        for (const key of maxKeys) aggregateMetrics.current[key] = values.reduce((max, value) => Math.max(max, value[key]), 0);
-        for (const key of sumKeys) aggregateMetrics.current[key] = values.reduce((sum, value) => sum + value[key], 0);
+        for (const key of maxKeys) {
+            if (retired) retiredMetrics.current[key] = Math.max(retiredMetrics.current[key], retired.metrics[key]);
+            aggregateMetrics.current[key] = values.reduce((max, value) => Math.max(max, value[key]), retiredMetrics.current[key]);
+        }
+        for (const key of sumKeys) {
+            if (retired) retiredMetrics.current[key] += retired.metrics[key];
+            aggregateMetrics.current[key] = values.reduce((sum, value) => sum + value[key], retiredMetrics.current[key]);
+        }
         aggregateMetrics.current.disposed = values.every(value => value.disposed);
         return aggregateMetrics.current;
     };
@@ -685,6 +693,8 @@ export function useP2P() {
         previewBroker.current = broker;
         return () => {
             live.current = false;
+            directPair.current?.abort();
+            directPair.current = null;
             autoDownloadQueue.current = [];
             autoDownloadQueued.current.clear();
             clearTimeout(toastTimer.current);
@@ -1003,7 +1013,7 @@ export function useP2P() {
                 const status = statuses.every(value => value === 'sent') ? 'sent' : statuses.every(value => value === 'sent' || value === 'failed') ? 'failed' : item.status;
                 return { ...item, recipients, status };
             }), true);
-            session.engine?.dispose(); syncAggregateMetrics(); session.pc?.close(); session.remoteFilesByAlias.clear(); session.sharedSources.clear();
+            session.engine?.dispose(); syncAggregateMetrics(session.engine ?? undefined); session.pc?.close(); session.remoteFilesByAlias.clear(); session.sharedSources.clear();
             if (live.current) {
                 const member = roomMembers.current.get(session.peerId);
                 if (member) roomMembers.current.set(session.peerId, { ...member, status: 'disconnected', connectionType: 'disconnected' });
@@ -1022,7 +1032,7 @@ export function useP2P() {
             if (retry) onTransportLost?.(session);
         };
         session.dispose = (retry = true, reason = 'transport_closed') => closeSession(retry, reason);
-        if (!linkId) {
+        if (!linkId && !directPair.current) {
             session.initialNegotiationTimer = window.setTimeout(() => {
                 session.initialNegotiationTimer = undefined;
                 if (sessions.current.get(session.peerId) !== session || session.status === 'connected' ||
@@ -1085,7 +1095,6 @@ export function useP2P() {
             },
         }, () => temporary.current ? 'temporary' : 'persistent', { peerId: session.peerId, peerName: session.username },
         { getMaxMessageSize: () => peer.sctp?.maxMessageSize });
-        transferEngines.current.add(session.engine);
         const opened = () => {
             if (sessions.current.get(session.peerId) !== session || commands.readyState !== 'open' || chunks.readyState !== 'open') return;
             if (session.status === 'connected') return;
@@ -1219,7 +1228,7 @@ export function useP2P() {
 
     const join = (newRoomId: string, newRoomType: RoomType = 'persistent') => {
         const room = newRoomId.trim();
-        if (!room || ws.current) return;
+        if (!room || ws.current || directPair.current) return;
         const rtcAvailable = typeof RTCPeerConnection === 'function';
         const joinGeneration = ++roomJoinGeneration.current;
         lastConnectionFailure.current = null; setConnectionNotice(null);
@@ -1750,6 +1759,7 @@ export function useP2P() {
         };
     };
     const retryConnection = () => {
+        if (directPair.current) return;
         if (ws.current) { ws.current.wake(); return; }
         if (currentRoom.current && !ws.current) join(currentRoom.current, temporary.current ? 'temporary' : 'persistent');
     };
@@ -1889,6 +1899,8 @@ export function useP2P() {
         autoDownloadQueued.current.clear();
         roomJoinGeneration.current++;
         const wasTemporary = temporary.current;
+        directPair.current?.abort();
+        directPair.current = null;
         const socket = ws.current;
         clearSignalingMonitor.current();
         ws.current = null;
@@ -1908,6 +1920,50 @@ export function useP2P() {
         queue.current = []; activeRecipientTransfers.current.clear(); setSendQueue([]);
         replaceReceivedFiles([]); replaceOnlineFiles([]); setChatMessages([]); setUnreadCount(0);
         if (wasTemporary) void clearTemporaryFiles(room).catch(error => showToast(`Unable to remove temporary files: ${String(error)}`));
+    };
+    const startDirectPair = async (invitation?: string) => {
+        if (currentRoom.current || directPair.current) throw new Error('Leave the current connection to start pairing.');
+        if (!window.isSecureContext || typeof RTCPeerConnection !== 'function') throw new Error('Open PeerLink on HTTPS or localhost in a WebRTC-capable browser.');
+        const offer = invitation === undefined ? null : parsePairCode(invitation, 'offer');
+        const room = offer?.room ?? `direct-${crypto.randomUUID()}`;
+        const controller = new AbortController();
+        directPair.current = controller;
+        iceServersRef.current = [];
+        currentRoom.current = room; temporary.current = true;
+        const selfId = offer ? 'guest' : 'host';
+        selfPeerIdRef.current = selfId; setSelfPeerId(selfId);
+        setRoomId(room); setRoomType('temporary'); setInRoom(true); setConnectionNotice(null);
+        const member: PeerMember = { peerId: offer ? 'host' : 'guest', username: validUsername(offer?.name) || 'Nearby device',
+            connectionType: 'disconnected', status: 'connecting' };
+        roomMembers.current.set(member.peerId, member);
+        try {
+            const session = createPeerSession(member, undefined, () => {
+                controller.abort();
+                setConnectionNotice('Direct pairing ended. Start again with both devices on the same Wi-Fi or hotspot.');
+            });
+            const pc = session.pc!;
+            if (offer) await pc.setRemoteDescription({ type: 'offer', sdp: offer.sdp });
+            controller.signal.throwIfAborted();
+            return await localPairCode(pc, room, identityRef.current, controller.signal);
+        } catch (error) {
+            if (directPair.current === controller) {
+                leaveRoom();
+                showToast(error instanceof Error ? error.message : 'Could not start direct pairing.');
+            }
+            throw error;
+        }
+    };
+
+    const finishDirectPair = async (reply: string) => {
+        const answer = parsePairCode(reply, 'answer');
+        const pc = sessions.current.get('guest')?.pc;
+        const controller = directPair.current;
+        if (!controller || controller.signal.aborted || !pc || pc.signalingState !== 'have-local-offer' || answer.room !== currentRoom.current) {
+            throw new Error('This reply belongs to a different or expired invitation.');
+        }
+        await pc.setRemoteDescription({ type: 'answer', sdp: answer.sdp });
+        controller.signal.throwIfAborted();
+        applyPeerProfile('guest', answer.name, undefined);
     };
     const openPreview = async (file: FileMetadata) => {
         const remote = onlineFilesRef.current.find(onlineFile => onlineFile.fileId === file.fileId &&
@@ -2081,7 +2137,7 @@ export function useP2P() {
     return { roomId, roomType, connected, connectionType, signalingStatus, connectionNotice, sendQueue, receivedFiles, onlineFiles, currentReceiving, currentReceivings,
         members, selectedPeerIds, setSelectedPeerIds, selfPeerId,
         connectionFormKey, chatMessages, unreadCount, settings, username, isChatOpen, isSettingsOpen, inRoom, hasPeer, toast,
-        setRoomId, join, retryConnection, leaveRoom, addFilesToQueue, pauseSending, resumeSending, retrySending, removeFromQueue, clearAllQueue,
+        setRoomId, join, startDirectPair, finishDirectPair, isDirectPair: directPair.current !== null, retryConnection, leaveRoom, addFilesToQueue, pauseSending, resumeSending, retrySending, removeFromQueue, clearAllQueue,
         retryPeerConnection,
         downloadFile, clearRoom, deleteReceivedFile, openPreview, closePreview, sendChatMessage, markChatRead, updateSettings, setIsChatOpen,
         setIsSettingsOpen, generateRoomId, dismissToast, notifyError: showToast, transferMetrics: syncAggregateMetrics(), getTransferDiagnostics };

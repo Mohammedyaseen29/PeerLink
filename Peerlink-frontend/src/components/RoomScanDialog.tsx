@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Camera, LoaderCircle, QrCode, RefreshCw, X } from "lucide-react";
 import { parseRoomInvite, type RoomInvite } from "../utils/roomInvite";
+import { parsePairCode } from "../connection/directPairing";
 import "./room.css";
 
 const PRODUCTION_ORIGIN = "https://peer-link-rho.vercel.app";
@@ -40,14 +41,17 @@ function getCameraErrorMessage(error: unknown): string {
 interface RoomScanDialogProps {
   isOpen: boolean;
   onClose: () => void;
-  onScanned: (invite: RoomInvite) => void;
+  onScanned?: (invite: RoomInvite) => void;
+  direct?: { type: 'offer' | 'answer'; scanned: (code: string) => void };
 }
 
-export function RoomScanDialog({ isOpen, onClose, onScanned }: RoomScanDialogProps) {
+export function RoomScanDialog({ isOpen, onClose, onScanned, direct }: RoomScanDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const videoViewportRef = useRef<HTMLDivElement>(null);
   const onCloseRef = useRef(onClose);
   const onScannedRef = useRef(onScanned);
+  const directRef = useRef(direct);
+  directRef.current = direct;
   const scanHandledRef = useRef(false);
   const [attempt, setAttempt] = useState(0);
   const [status, setStatus] = useState<ScanStatus>("starting");
@@ -126,17 +130,26 @@ export function RoomScanDialog({ isOpen, onClose, onScanned }: RoomScanDialogPro
       if (destroyed) return;
       const activeScanner = new QrScanner(activeVideo, (result) => {
         if (destroyed || scanHandledRef.current) return;
-        const invite = parseSupportedInvite(result.data);
-        if (!invite) {
-          setScanError("That QR code is not a supported PeerLink room invite. Try the sender’s Show QR code.");
-          return;
+        const pairing = directRef.current;
+        let accept: () => void;
+        if (pairing) {
+          try { parsePairCode(result.data, pairing.type); }
+          catch { setScanError(`Scan the direct pairing ${pairing.type === 'offer' ? 'invitation' : 'reply'} on the other device.`); return; }
+          accept = () => pairing.scanned(result.data);
+        } else {
+          const invite = parseSupportedInvite(result.data);
+          if (!invite) {
+            setScanError("That QR code is not a supported PeerLink room invite. Try the sender’s Show QR code.");
+            return;
+          }
+          accept = () => onScannedRef.current?.(invite);
         }
 
         scanHandledRef.current = true;
         setStatus("joining");
         setScanError(null);
         stopSession();
-        onScannedRef.current(invite);
+        accept();
         onCloseRef.current();
       }, {
         preferredCamera: "environment",
@@ -180,8 +193,8 @@ export function RoomScanDialog({ isOpen, onClose, onScanned }: RoomScanDialogPro
       <div className="room-scan-content">
         <header className="room-scan-header">
           <div>
-            <span className="room-invite-eyebrow"><Camera size={14} /> Join a room</span>
-            <h2 id="room-scan-title">Scan a room QR code</h2>
+            <span className="room-invite-eyebrow"><Camera size={14} /> {direct ? "Direct pairing" : "Join a room"}</span>
+            <h2 id="room-scan-title">{direct ? "Scan the other device" : "Scan a room QR code"}</h2>
           </div>
           <button type="button" className="room-invite-close" onClick={closeDialog} aria-label="Close QR scanner" autoFocus>
             <X size={18} />
@@ -189,7 +202,7 @@ export function RoomScanDialog({ isOpen, onClose, onScanned }: RoomScanDialogPro
         </header>
 
         <p id="room-scan-description" className="room-invite-description">
-          Point your camera at the sender’s PeerLink room QR code.
+          {direct ? "Point your camera at the pairing code on the other device." : "Point your camera at the sender’s PeerLink room QR code."}
         </p>
 
         <div ref={videoViewportRef} className="room-scan-video-frame" />
@@ -208,7 +221,7 @@ export function RoomScanDialog({ isOpen, onClose, onScanned }: RoomScanDialogPro
             <RefreshCw size={15} /> Try camera again
           </button>
         )}
-        {status !== "joining" && <p className="room-scan-manual-hint">Or close this window and enter the room ID manually.</p>}
+        {status !== "joining" && <p className="room-scan-manual-hint">{direct ? "You can also paste the pairing code." : "Or close this window and enter the room ID manually."}</p>}
       </div>
     </dialog>
   );
