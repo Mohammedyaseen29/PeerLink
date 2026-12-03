@@ -1,6 +1,7 @@
 import { Clock, Download } from "lucide-react";
 import type { ReceivingFile } from "../types";
 import { formatBytes, formatTime, calculateETA } from "../utils/helpers";
+import { TransferCheckpoints } from "./TransferCheckpoints";
 import "./transfer-workspace.css";
 
 interface ReceiveProgressProps {
@@ -23,7 +24,7 @@ export function ReceiveProgress({ receivings }: ReceiveProgressProps) {
                     <span className="section-title">Receiving files</span>
                     <span>{formatBytes(receivedBytes)} of {formatBytes(totalBytes)}</span>
                 </div>
-                <progress className="transfer-progress overall-progress" value={progress} max={100} aria-label="Overall receiving progress" />
+                <TransferCheckpoints progress={progress} label="Overall receiving progress" />
                 <div className="receive-overall-meta">
                     {totalSpeed > 0 && <span>{formatBytes(totalSpeed)}/s</span>}
                     {overallEta !== Infinity && overallEta > 0 && <span><Clock size={13} aria-hidden="true" />{formatTime(overallEta)} left</span>}

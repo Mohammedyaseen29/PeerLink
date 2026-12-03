@@ -134,3 +134,9 @@ progress.transfer-progress::-moz-progress-bar { background: #c4f55a; border-radi
     progress.transfer-progress::-webkit-progress-value { transition: none; }
     .download-spinner { animation: none; }
 }
+.checkpoint-caption, .checkpoint-caption > span:first-child { display: flex; align-items: center; gap: 6px; }
+.checkpoint-caption { justify-content: space-between; margin-bottom: 7px; color: #d7edb9; font-size: .75rem; font-variant-numeric: tabular-nums; }
+.checkpoint-track { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }
+.checkpoint-track > span { overflow: hidden; height: 6px; border-radius: 2px; background: #49553e; }
+.checkpoint-track i { display: block; height: 100%; background: #c4f55a; transform-origin: left; }
+@media (prefers-reduced-motion: no-preference) { .checkpoint-track i { transition: transform 160ms ease-out; } }

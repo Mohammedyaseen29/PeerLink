@@ -38,10 +38,30 @@ function transferChunkSize(id: string, getMaxMessageSize?: () => number | undefi
     if (payloadLimit < 1) throw new Error('The peer data channel has a message limit too small for file transfer.');
     return payloadLimit;
 }
-type Packet = { chunkIndex: number; data: ArrayBuffer; hash: Uint8Array };
+type Packet = { chunkIndex: number; data: ArrayBuffer; hash: Uint8Array; inflatedSize?: number };
+
+async function inflateChunk(data: ArrayBuffer, size: number): Promise<ArrayBuffer> {
+    const reader = new Blob([data]).stream().pipeThrough(new DecompressionStream('deflate')).getReader();
+    const output = new Uint8Array(size);
+    let offset = 0;
+    try {
+        while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value.length > size - offset) {
+                await reader.cancel();
+                throw new Error('Expanded chunk exceeds its declared size');
+            }
+            output.set(value, offset);
+            offset += value.length;
+        }
+        if (offset !== size) throw new Error('Expanded chunk size mismatch');
+        return output.buffer;
+    } finally { reader.releaseLock(); }
+}
 type PendingBatch = { packets: Packet[]; validation: Promise<void>; timerFlush: boolean };
-type Incoming = { meta: FileMetadata; wireId: string; next: number; committed: number; queue: Packet[]; writing: boolean; committing: boolean; cancelled: boolean; reportedComplete: boolean; flushRequested: boolean; pendingBatch?: PendingBatch; cleanup?: Promise<void>; timer?: number };
-type Outgoing = { id: string; file: File; chunkSize: number; next: number; committed: number; ready: boolean; paused: boolean; done: boolean; error?: Error; progress: (bytes: number) => void; lastUpdate: number };
+type Incoming = { meta: FileMetadata; wireId: string; deflate: boolean; next: number; committed: number; queue: Packet[]; writing: boolean; committing: boolean; cancelled: boolean; reportedComplete: boolean; flushRequested: boolean; pendingBatch?: PendingBatch; cleanup?: Promise<void>; timer?: number };
+type Outgoing = { id: string; file: File; chunkSize: number; deflate: boolean; next: number; committed: number; ready: boolean; paused: boolean; done: boolean; error?: Error; progress: (bytes: number) => void; lastUpdate: number };
 export type TransferEngineOptions = { getMaxMessageSize?: () => number | undefined };
 export type TransferEvents = {
     receiving: (meta: FileMetadata, bytes: number) => void;
@@ -190,7 +210,8 @@ export class TransferEngine {
                 ...(Number(size) > 32 * 1024 * 1024 ? { storageFormat: 'extent-v1' as const } : {}),
                 roomId: this.room(), roomType: this.roomType(), path: path || undefined,
                 mimeType: typeof msg.mimeType === 'string' ? msg.mimeType : '', receivedChunks: 0, status: 'receiving', createdAt: Date.now() };
-            const incoming: Incoming = { meta, wireId: fileId, next: 0, committed: 0, queue: [], writing: false, committing: false,
+            const deflate = msg.version === 4 && msg.encoding === 'deflate' && typeof DecompressionStream === 'function';
+            const incoming: Incoming = { meta, wireId: fileId, deflate, next: 0, committed: 0, queue: [], writing: false, committing: false,
                 cancelled: false, reportedComplete: false, flushRequested: false };
             this.incoming = incoming;
             await this.checkAvailableStorage(meta);
@@ -206,7 +227,7 @@ export class TransferEngine {
                 return;
             }
             this.emitReceiving(meta, 0);
-            this.message({ type: 'transfer_ready', fileId });
+            this.message({ type: 'transfer_ready', fileId, ...(deflate ? { encoding: 'deflate' } : {}) });
             if (!meta.totalChunks) await this.finishIncoming(incoming);
         } else if (msg.type === 'transfer_cancel') {
             const incoming = this.incoming;
@@ -222,7 +243,10 @@ export class TransferEngine {
                 this.emitCancelled({ ...incoming.meta });
             }
         } else if (out && msg.fileId === out.id) {
-            if (msg.type === 'transfer_ready') out.ready = true;
+            if (msg.type === 'transfer_ready' && !out.ready) {
+                out.deflate = msg.encoding === 'deflate';
+                out.ready = true;
+            }
             if (msg.type === 'transfer_progress' || msg.type === 'transfer_complete') {
                 const count = Number(msg.committed);
                 if (!Number.isInteger(count) || count < out.committed || count > out.next) throw new Error('Invalid receiver progress');
@@ -250,7 +274,9 @@ export class TransferEngine {
             const packet = event.data as ArrayBuffer;
             if (!(packet instanceof ArrayBuffer) || packet.byteLength < 38) throw new Error('Invalid packet');
             const view = new DataView(packet);
-            const length = view.getUint16(0, true);
+            const flags = view.getUint16(0, true);
+            const compressed = (flags & 0x8000) !== 0;
+            const length = flags & 0x7fff;
             if (length > 64 || 38 + length > packet.byteLength) throw new Error('Invalid packet header');
             const id = encoder.decode(new Uint8Array(packet, 6, length));
             if (id !== incoming.wireId) return; // Late packets from a cancelled file.
@@ -258,10 +284,13 @@ export class TransferEngine {
             if (index < incoming.next) return;
             const chunkSize = incoming.meta.chunkSize ?? LEGACY_CHUNK_SIZE;
             const expected = Math.min(chunkSize, incoming.meta.size - index * chunkSize);
-            if (index !== incoming.next || expected <= 0 || packet.byteLength - 38 - length !== expected) throw new Error('File chunk sequence or size mismatch');
+            const wireSize = packet.byteLength - 38 - length;
+            if (index !== incoming.next || expected <= 0 ||
+                (compressed ? !incoming.deflate || wireSize <= 0 || wireSize >= expected : wireSize !== expected)) throw new Error('File chunk sequence or size mismatch');
             if (incoming.next - incoming.committed >= WINDOW) throw new Error('Receiver buffer limit exceeded');
             incoming.next++;
-            incoming.queue.push({ chunkIndex: index, data: packet.slice(38 + length), hash: new Uint8Array(packet.slice(6 + length, 38 + length)) });
+            incoming.queue.push({ chunkIndex: index, data: packet.slice(38 + length), hash: new Uint8Array(packet.slice(6 + length, 38 + length)),
+                inflatedSize: compressed ? expected : undefined });
             this.metrics.peakReceiveBytes = Math.max(this.metrics.peakReceiveBytes,
                 Math.min(incoming.next * chunkSize, incoming.meta.size) - Math.min(incoming.committed * chunkSize, incoming.meta.size));
             this.scheduleFlush(incoming);
@@ -284,12 +313,18 @@ export class TransferEngine {
         }, 128);
     }
 
-    private validateBatch(batch: Packet[]): Promise<void> {
+    private async validateBatch(batch: Packet[]): Promise<void> {
         const hashStarted = performance.now();
-        return Promise.all(batch.map(async packet => {
-            const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', packet.data));
-            if (!hash.every((byte, i) => byte === packet.hash[i])) throw new Error('File integrity check failed');
-        })).then(() => undefined).finally(() => { this.metrics.hashMs += performance.now() - hashStarted; });
+        try {
+            // Bound native decompressor state independently of the receive credit window.
+            for (const packet of batch) {
+                if (packet.inflatedSize !== undefined) packet.data = await inflateChunk(packet.data, packet.inflatedSize);
+            }
+            await Promise.all(batch.map(async packet => {
+                const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', packet.data));
+                if (!hash.every((byte, i) => byte === packet.hash[i])) throw new Error('File integrity check failed');
+            }));
+        } finally { this.metrics.hashMs += performance.now() - hashStarted; }
     }
 
     private prepareNextBatch(incoming: Incoming) {
@@ -454,7 +489,7 @@ export class TransferEngine {
             }, 30000);
             this.reads.set(requestId, { resolve, reject, timer });
             this.metrics.pendingReads = this.reads.size;
-            try { this.getWorker().postMessage({ type: 'read', requestId, fileId: out.id, start, count, chunkSize: out.chunkSize }); }
+            try { this.getWorker().postMessage({ type: 'read', requestId, fileId: out.id, start, count, chunkSize: out.chunkSize, deflate: out.deflate }); }
             catch (error) {
                 clearTimeout(timer);
                 this.reads.delete(requestId);
@@ -482,7 +517,7 @@ export class TransferEngine {
             throw new Error('The file name or relative path is not supported. Rename the file and retry.');
         }
         const chunkSize = transferChunkSize(id, this.options.getMaxMessageSize);
-        const out: Outgoing = { id, file, chunkSize, next: 0, committed: 0, ready: false, paused: false, done: false, progress, lastUpdate: 0 };
+        const out: Outgoing = { id, file, chunkSize, deflate: false, next: 0, committed: 0, ready: false, paused: false, done: false, progress, lastUpdate: 0 };
         this.outgoing = out;
         const totalChunks = Math.ceil(file.size / out.chunkSize);
         if (totalChunks > 0x1_0000_0000) {
@@ -508,7 +543,7 @@ export class TransferEngine {
                 nextRead = this.read(out, 0, Math.min(INITIAL_READ_BATCH, totalChunks));
                 nextRead.catch(() => undefined);
             }
-            this.message({ type: 'transfer_meta', version: 4, fileId: id, name: file.name, path, sharedWithRoom,
+            this.message({ type: 'transfer_meta', version: 4, encoding: 'deflate', fileId: id, name: file.name, path, sharedWithRoom,
                 mimeType: getFileMimeType(file), size: file.size, totalChunks, chunkSize: out.chunkSize });
             while (!out.ready) {
                 check();
