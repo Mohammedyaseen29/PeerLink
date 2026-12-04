@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Camera, LoaderCircle, QrCode, RefreshCw, X } from "lucide-react";
 import { parseRoomInvite, type RoomInvite } from "../utils/roomInvite";
-import { parsePairCode } from "../connection/directPairing";
+import { pairLinkType, parsePairCode } from "../connection/directPairing";
 import "./room.css";
 
 const PRODUCTION_ORIGIN = "https://peer-link-rho.vercel.app";
@@ -133,7 +133,9 @@ export function RoomScanDialog({ isOpen, onClose, onScanned, direct }: RoomScanD
         const pairing = directRef.current;
         let accept: () => void;
         if (pairing) {
-          try { parsePairCode(result.data, pairing.type); }
+          try {
+            if (pairLinkType(result.data) !== pairing.type) parsePairCode(result.data, pairing.type);
+          }
           catch { setScanError(`Scan the direct pairing ${pairing.type === 'offer' ? 'invitation' : 'reply'} on the other device.`); return; }
           accept = () => pairing.scanned(result.data);
         } else {

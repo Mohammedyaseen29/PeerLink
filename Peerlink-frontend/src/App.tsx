@@ -383,7 +383,7 @@ function App() {
               <button className="btn btn-secondary" aria-pressed={pairingMode === 'online'} onClick={() => setPairingMode('online')}>Online room</button>
             </div>}
             {isDirectPair || (!inRoom && pairingMode === 'direct') ? <DirectPairing key={connectionFormKey}
-              active={isDirectPair} connected={connected} failed={signalingStatus === 'unreachable'} start={startDirectPair}
+              active={isDirectPair} connected={connected} failed={signalingStatus === 'unreachable'} failure={connectionNotice} start={startDirectPair}
               finish={finishDirectPair} leave={() => { handleClosePreview(); leaveRoom(); }} /> : <RoomConnection
               key={connectionFormKey}
               roomId={roomId}

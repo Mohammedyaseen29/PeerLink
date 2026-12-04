@@ -9,7 +9,7 @@ import { createRemotePreviewUrl, MAX_PREVIEW_RANGE_BYTES, RangeBroker, type Prev
 import { getRecentDiagnostics, recordTransferDiagnostic } from '../transferDiagnostics';
 import { DEFAULT_ICE_SERVERS, parseIceServers, hasRelayServer, connectionFailureMessage, type FailedConnection } from '../connection/iceConfiguration';
 import { aggregateConnectionType, selectedIcePair, summarizeIcePaths, watchConnectionPath } from '../connection/connectionPath';
-import { localPairCode, parsePairCode } from '../connection/directPairing';
+import { decodePairLink, localPairCode } from '../connection/directPairing';
 
 export { getRecentDiagnostics } from '../transferDiagnostics';
 
@@ -1924,7 +1924,11 @@ export function useP2P() {
     const startDirectPair = async (invitation?: string) => {
         if (currentRoom.current || directPair.current) throw new Error('Leave the current connection to start pairing.');
         if (!window.isSecureContext || typeof RTCPeerConnection !== 'function') throw new Error('Open PeerLink on HTTPS or localhost in a WebRTC-capable browser.');
-        const offer = invitation === undefined ? null : parsePairCode(invitation, 'offer');
+        const generation = roomJoinGeneration.current;
+        const offer = invitation === undefined ? null : await decodePairLink(invitation, 'offer');
+        if (!live.current || generation !== roomJoinGeneration.current || currentRoom.current || directPair.current) {
+            throw new Error('Pairing was interrupted. Try again.');
+        }
         const room = offer?.room ?? `direct-${crypto.randomUUID()}`;
         const controller = new AbortController();
         directPair.current = controller;
@@ -1939,12 +1943,17 @@ export function useP2P() {
         try {
             const session = createPeerSession(member, undefined, () => {
                 controller.abort();
-                setConnectionNotice('Direct pairing ended. Start again with both devices on the same Wi-Fi or hotspot.');
+                setConnectionNotice('The devices could not reach each other. Check that both are on the same Wi-Fi or hotspot, then create a new invitation.');
             });
             const pc = session.pc!;
             if (offer) await pc.setRemoteDescription({ type: 'offer', sdp: offer.sdp });
             controller.signal.throwIfAborted();
-            return await localPairCode(pc, room, identityRef.current, controller.signal);
+            const link = await localPairCode(pc, room, identityRef.current, controller.signal);
+            controller.signal.throwIfAborted();
+            if (offer && session.status !== 'connected') {
+                session.initialNegotiationTimer = window.setTimeout(() => session.dispose?.(true, 'direct_reply_timeout'), 90000);
+            }
+            return link;
         } catch (error) {
             if (directPair.current === controller) {
                 leaveRoom();
@@ -1955,15 +1964,20 @@ export function useP2P() {
     };
 
     const finishDirectPair = async (reply: string) => {
-        const answer = parsePairCode(reply, 'answer');
-        const pc = sessions.current.get('guest')?.pc;
         const controller = directPair.current;
-        if (!controller || controller.signal.aborted || !pc || pc.signalingState !== 'have-local-offer' || answer.room !== currentRoom.current) {
+        const session = sessions.current.get('guest');
+        const pc = session?.pc;
+        const answer = await decodePairLink(reply, 'answer');
+        if (!controller || controller !== directPair.current || controller.signal.aborted || !session || !pc ||
+            pc.signalingState !== 'have-local-offer' || answer.room !== currentRoom.current) {
             throw new Error('This reply belongs to a different or expired invitation.');
         }
         await pc.setRemoteDescription({ type: 'answer', sdp: answer.sdp });
         controller.signal.throwIfAborted();
         applyPeerProfile('guest', answer.name, undefined);
+        if (session.status !== 'connected') {
+            session.initialNegotiationTimer = window.setTimeout(() => session.dispose?.(true, 'direct_connect_timeout'), 35000);
+        }
     };
     const openPreview = async (file: FileMetadata) => {
         const remote = onlineFilesRef.current.find(onlineFile => onlineFile.fileId === file.fileId &&
