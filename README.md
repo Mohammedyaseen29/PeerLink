@@ -2,11 +2,12 @@
 
 ## Pair two nearby devices
 
-Open PeerLink over HTTPS or localhost on both devices and connect them to the same Wi-Fi or hotspot. Choose **Direct pairing** on both.
+Open the same HTTPS PeerLink site on both devices and connect them to the same Wi-Fi or hotspot. Keep the original invitation tab open until both devices connect.
 
 1. On the first device, choose **Create invitation**.
-2. On the second, choose **Use an invitation** and scan the QR code. You can also paste the invitation and choose **Create reply**.
-3. Scan the reply on the first device, or paste it and choose **Connect devices**. Once both show **Devices paired**, either device can send files.
+2. On the second, scan the invitation with the phone camera and open the PeerLink link. Choose **Accept invitation**. You can also choose **Use an invitation** in PeerLink and scan or paste the copied invitation link there.
+3. In the original invitation tab, choose **Scan reply** and scan the QR from the second device. For a device without a camera, copy the reply link on the second device, then choose **Paste reply link** on the first and connect. If the reply link opens in a second tab on the first device, choose **Return reply to invitation**.
+4. Once both devices show **Devices paired**, either device can send files.
 
 After the app loads, direct pairing uses local WebRTC candidates and exchanges connection details through the two codes. It uses no signaling server, STUN provider, TURN relay or file host. The network must allow the devices to reach each other. Download the files you want to keep before leaving this temporary session. **Online room** remains available for hosted discovery and relay-assisted connections.
 

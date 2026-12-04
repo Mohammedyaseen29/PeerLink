@@ -1,7 +1,7 @@
-import { useState } from 'react';
-import { Check, Copy, Link2, QrCode, ScanLine } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { Check, Copy, Link2, ScanLine, Share2 } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
-import { MAX_PAIR_CODE } from '../connection/directPairing';
+import { MAX_PAIR_LINK, pairLinkType, type PairType } from '../connection/directPairing';
 import { RoomScanDialog } from './RoomScanDialog';
 import './room.css';
 
@@ -9,79 +9,169 @@ type Props = {
     active: boolean;
     connected: boolean;
     failed: boolean;
+    failure: string | null;
     start: (invitation?: string) => Promise<string>;
     finish: (reply: string) => Promise<void>;
     leave: () => void;
 };
 
-export function DirectPairing({ active, connected, failed, start, finish, leave }: Props) {
+const REPLY_CHANNEL = 'peerlink-direct-reply';
+
+export function DirectPairing({ active, connected, failed, failure, start, finish, leave }: Props) {
     const [step, setStep] = useState<'choose' | 'invite' | 'reply' | 'waiting'>('choose');
     const [code, setCode] = useState('');
     const [output, setOutput] = useState('');
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState('');
     const [scanner, setScanner] = useState(false);
-    const [showQr, setShowQr] = useState(false);
     const [copied, setCopied] = useState(false);
-    const outputLabel = step === 'reply' ? 'Your invitation' : 'Your reply';
-    const run = async (incoming?: string) => {
-        if (busy) return;
+    const [showPaste, setShowPaste] = useState(false);
+    const [incomingLink, setIncomingLink] = useState<{ url: string; type: PairType } | null>(null);
+    const [forwarded, setForwarded] = useState(false);
+    const running = useRef(false);
+    const outputLabel = step === 'reply' ? 'Invitation' : 'Reply';
+
+    useEffect(() => {
+        const readLink = () => {
+            const url = window.location.href;
+            const type = pairLinkType(url);
+            if (!type) return;
+            window.history.replaceState(window.history.state, '', window.location.pathname + window.location.search);
+            setIncomingLink({ url, type });
+            setForwarded(false);
+        };
+        readLink();
+        window.addEventListener('hashchange', readLink);
+        return () => window.removeEventListener('hashchange', readLink);
+    }, []);
+
+    const run = async (type: PairType, incoming?: string, onReplyAccepted?: () => void) => {
+        if (running.current) return;
+        running.current = true;
         setBusy(true); setError(''); setCopied(false);
         try {
-            if (step === 'reply') {
+            if (type === 'answer') {
                 await finish(incoming ?? code);
+                onReplyAccepted?.();
                 setOutput('');
                 setStep('waiting');
             } else {
                 const generated = await start(incoming);
                 setOutput(generated);
                 setStep(incoming === undefined ? 'reply' : 'waiting');
-                setShowQr(new TextEncoder().encode(generated).length <= 2000);
             }
             setCode('');
+            setShowPaste(false);
+            setIncomingLink(null);
         } catch (cause) { setError(cause instanceof Error ? cause.message : 'Pairing failed. Try again.'); }
-        finally { setBusy(false); }
+        finally { running.current = false; setBusy(false); }
     };
+    const runReply = useRef(run);
+    runReply.current = run;
+    useEffect(() => {
+        if (step !== 'reply' || failed || typeof BroadcastChannel !== 'function') return;
+        const channel = new BroadcastChannel(REPLY_CHANNEL);
+        channel.onmessage = ({ data }) => {
+            if (typeof data?.id !== 'string' || typeof data.url !== 'string' || pairLinkType(data.url) !== 'answer') return;
+            void runReply.current('answer', data.url, () => {
+                try { channel.postMessage({ accepted: data.id }); } catch { /* The invitation was closed. */ }
+            });
+        };
+        return () => { channel.onmessage = null; channel.close(); };
+    }, [step, failed]);
+
+    const forwardReply = async (url: string) => {
+        if (running.current) return;
+        if (typeof BroadcastChannel !== 'function') {
+            setError('Copy the reply link and paste it in the original invitation tab.');
+            return;
+        }
+        running.current = true;
+        setBusy(true); setError('');
+        const id = crypto.randomUUID();
+        const channel = new BroadcastChannel(REPLY_CHANNEL);
+        try {
+            const accepted = await new Promise<boolean>(resolve => {
+                const timer = window.setTimeout(() => resolve(false), 3000);
+                channel.onmessage = ({ data }) => {
+                    if (data?.accepted !== id) return;
+                    clearTimeout(timer);
+                    resolve(true);
+                };
+                channel.postMessage({ id, url });
+            });
+            if (accepted) setForwarded(true);
+            else setError('Open the original invitation tab. Scan the reply there or paste this link.');
+        } finally { channel.close(); running.current = false; setBusy(false); }
+    };
+
     const copy = async () => {
-        try { await navigator.clipboard.writeText(output); setCopied(true); }
-        catch { setError('Select the code and copy it manually.'); }
+        const url = output || incomingLink?.url;
+        if (!url) return;
+        try { await navigator.clipboard.writeText(url); setCopied(true); }
+        catch { setError('Clipboard access is unavailable. Scan the QR or use Share link.'); }
     };
+    const share = async () => {
+        try { await navigator.share({ title: 'PeerLink ' + outputLabel.toLowerCase(), url: output }); }
+        catch (cause) {
+            if (!(cause instanceof DOMException && cause.name === 'AbortError')) setError('Sharing is unavailable. Use Copy link.');
+        }
+    };
+    const scanType = step === 'reply' ? 'answer' : 'offer';
     return <section className="connect-card direct-pair" aria-labelledby="direct-title">
         <div className="connect-card-topline"><span className="connect-card-label"><Link2 size={16} /> Direct pairing</span></div>
         <div className="connect-card-intro">
             <h2 id="direct-title">{connected ? 'Devices paired.' : failed ? 'Connection ended.' : 'Pair nearby devices.'}</h2>
             <p>{connected ? 'Send files in either direction. Save received files before leaving this session.'
-                : failed ? 'Start a new invitation with both devices on the same Wi-Fi or hotspot.'
-                : 'Use the same Wi-Fi or hotspot. Exchange two codes to connect without a server.'}</p>
+                : failed ? failure : 'Connect both devices to the same Wi-Fi or hotspot.'}</p>
         </div>
         {!connected && !failed && <>
-            {step === 'choose' && <div className="direct-actions">
-                <button className="btn btn-primary" disabled={busy} onClick={() => void run()}>Create invitation</button>
+            {incomingLink && <div className="direct-code">
+                <p role="status">{forwarded ? 'Reply delivered. Return to your original invitation tab.'
+                    : incomingLink.type === 'offer' ? 'Invitation ready. Accept it to show your reply.'
+                        : 'Send this reply back to your original invitation tab.'}</p>
+                {!forwarded && <div className="direct-actions">
+                    <button className="btn btn-primary" disabled={busy} onClick={() => {
+                        if (incomingLink.type === 'answer' && step !== 'reply') void forwardReply(incomingLink.url);
+                        else void run(incomingLink.type, incomingLink.url);
+                    }}>{incomingLink.type === 'offer' ? 'Accept invitation' : step === 'reply' ? 'Connect devices' : 'Return reply to invitation'}</button>
+                    {incomingLink.type === 'answer' && !active && <button className="btn btn-secondary" onClick={() => void copy()}>{copied ? 'Copied' : 'Copy reply link'}</button>}
+                    <button className="btn btn-secondary" disabled={busy} onClick={() => { setIncomingLink(null); setError(''); }}>Dismiss link</button>
+                </div>}
+            </div>}
+            {!incomingLink && step === 'choose' && <div className="direct-actions">
+                <button className="btn btn-primary" disabled={busy} onClick={() => void run('offer')}>Create invitation</button>
                 <button className="btn btn-secondary" disabled={busy} onClick={() => setStep('invite')}>Use an invitation</button>
             </div>}
             {output && <div className="direct-code">
-                <p>{step === 'reply' ? 'On the second device, choose “Use an invitation” and scan or paste this code.' : 'Return this reply to the device that created the invitation.'}</p>
-                {showQr && <QRCodeSVG value={output} size={280} level="L" marginSize={4} role="img" aria-label={outputLabel + ' QR code'} />}
-                <label htmlFor="direct-output">{outputLabel}</label>
-                <textarea id="direct-output" readOnly value={output} rows={2} onFocus={e => e.target.select()} spellCheck={false} />
+                <p>{step === 'reply' ? 'Scan this invitation with the second device’s camera, then open PeerLink.'
+                    : 'On the first device, scan this reply from the original invitation screen.'}</p>
+                {output.length <= 2000 && <QRCodeSVG value={output} size={300} level={output.length <= 1500 ? 'M' : 'L'} marginSize={4} role="img" aria-label={outputLabel + ' QR code'} />}
+                {output.length > 2000 && <p>Share or copy the link to open it on the other device.</p>}
                 <div className="direct-actions">
-                    <button className="btn btn-secondary" onClick={() => void copy()}>{copied ? <Check size={15} /> : <Copy size={15} />}{copied ? 'Copied' : 'Copy code'}</button>
-                    {new TextEncoder().encode(output).length <= 2000 && <button className="btn btn-secondary" onClick={() => setShowQr(!showQr)}><QrCode size={15} />{showQr ? 'Hide QR' : 'Show QR'}</button>}
+                    <button className="btn btn-secondary" onClick={() => void copy()}>{copied ? <Check size={15} /> : <Copy size={15} />}{copied ? 'Copied' : 'Copy ' + outputLabel.toLowerCase() + ' link'}</button>
+                    {typeof navigator.share === 'function' && <button className="btn btn-secondary" onClick={() => void share()}><Share2 size={15} />Share link</button>}
                 </div>
             </div>}
-            {(step === 'invite' || step === 'reply') && <form onSubmit={event => { event.preventDefault(); void run(code.trim()); }}>
-                <label htmlFor="direct-input">{step === 'invite' ? 'Invitation from the first device' : 'Reply from the second device'}</label>
-                <textarea id="direct-input" value={code} onChange={event => setCode(event.target.value)} rows={2} maxLength={MAX_PAIR_CODE} spellCheck={false} />
+            {!incomingLink && (step === 'invite' || step === 'reply') && <>
                 <div className="direct-actions">
-                    <button type="button" className="btn btn-secondary" disabled={busy} onClick={() => setScanner(true)}><ScanLine size={16} />Scan code</button>
-                    <button className="btn btn-primary" type="submit" disabled={busy || !code.trim()}>{step === 'invite' ? 'Create reply' : 'Connect devices'}</button>
+                    <button type="button" className="btn btn-primary" disabled={busy} onClick={() => setScanner(true)}><ScanLine size={16} />{step === 'reply' ? 'Scan reply' : 'Scan invitation'}</button>
+                    <button type="button" className="btn btn-secondary" disabled={busy} aria-expanded={showPaste} onClick={() => setShowPaste(!showPaste)}>
+                        {step === 'reply' ? 'Paste reply link' : 'Paste invitation link'}
+                    </button>
                 </div>
-            </form>}
+                {showPaste && <form onSubmit={event => { event.preventDefault(); void run(scanType, code.trim()); }}>
+                    <label htmlFor="direct-input">{step === 'invite' ? 'Invitation link' : 'Reply link'}</label>
+                    <input id="direct-input" type="password" autoComplete="off" value={code} onChange={event => setCode(event.target.value)}
+                        maxLength={MAX_PAIR_LINK} spellCheck={false} disabled={busy} />
+                    <button className="btn btn-primary" type="submit" disabled={busy || !code.trim()}>{step === 'invite' ? 'Accept invitation' : 'Connect devices'}</button>
+                </form>}
+            </>}
             {busy && <p role="status">Preparing the connection…</p>}
             {step === 'waiting' && <p role="status">Waiting for the devices to connect…</p>}
             {error && <p className="connect-input-error" role="alert">{error}</p>}
-            <RoomScanDialog isOpen={scanner} onClose={() => setScanner(false)} direct={{ type: step === 'invite' ? 'offer' : 'answer', scanned: value => void run(value) }} />
+            <RoomScanDialog isOpen={scanner} onClose={() => setScanner(false)} direct={{ type: scanType, scanned: value => void run(scanType, value) }} />
         </>}
-        {active && <button className="connect-leave-button" onClick={leave}>{connected ? 'Leave direct session' : 'Close pairing'}</button>}
+        {active && <button className="connect-leave-button" onClick={leave}>{connected ? 'Leave direct session' : failed ? 'Start over' : 'Close pairing'}</button>}
     </section>;
 }

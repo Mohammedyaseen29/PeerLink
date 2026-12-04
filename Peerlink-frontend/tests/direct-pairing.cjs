@@ -4,8 +4,9 @@ const { randomBytes } = require('node:crypto');
 const path = require('node:path');
 const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
 
-async function endpoint(browser, origin, errors) {
-    const page = await browser.newPage({ serviceWorkers: 'block', viewport: { width: 390, height: 844 } });
+async function endpoint(context, url, errors) {
+    const page = await context.newPage();
+    const origin = new URL(url).origin;
     page.on('pageerror', error => errors.push(error.message));
     page.on('websocket', () => errors.push('Direct pairing opened a signaling socket'));
     await page.route(/^https?:/, route => {
@@ -16,6 +17,28 @@ async function endpoint(browser, origin, errors) {
     await page.addInitScript(() => {
         window.showSaveFilePicker = undefined;
         window.testPeers = [];
+        navigator.mediaDevices.getUserMedia = async () => {
+            const image = new Image();
+            image.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(window.testCameraQr);
+            await image.decode();
+            const canvas = document.createElement('canvas');
+            canvas.width = 800;
+            canvas.height = 600;
+            const ctx = canvas.getContext('2d');
+            ctx.imageSmoothingEnabled = false;
+            const paint = () => {
+                ctx.fillStyle = '#fff';
+                ctx.fillRect(0, 0, 800, 600);
+                ctx.drawImage(image, 200, 100, 400, 400);
+            };
+            const stream = canvas.captureStream(10);
+            paint();
+            const timer = setInterval(() => {
+                if (stream.getVideoTracks()[0].readyState === 'ended') clearInterval(timer);
+                else paint();
+            }, 100);
+            return stream;
+        };
         window.RTCPeerConnection = class extends RTCPeerConnection {
             constructor(config) {
                 super(config);
@@ -24,23 +47,56 @@ async function endpoint(browser, origin, errors) {
             }
         };
     });
-    await page.goto(origin);
+    await page.goto(url);
     return page;
 }
 
-async function pair(host, guest) {
+async function copyLink(page, label, type) {
+    await page.getByRole('button', { name: label, exact: true }).click();
+    await page.getByRole('button', { name: 'Copied', exact: true }).waitFor();
+    const value = await page.evaluate(() => navigator.clipboard.readText());
+    assert.equal(new URL(value).origin, new URL(page.url()).origin);
+    assert.match(new URL(value).hash, new RegExp('^#pair=' + type + '\\.[gz][A-Za-z0-9_-]+$'));
+    assert.ok(value.length < 1500);
+    assert.equal(await page.locator('textarea').count(), 0);
+    return value;
+}
+
+async function scan(source, qrName, target, button) {
+    const svg = await source.getByRole('img', { name: qrName, exact: true }).evaluate(element => new XMLSerializer().serializeToString(element));
+    await target.evaluate(value => { window.testCameraQr = value; }, svg);
+    await target.getByRole('button', { name: button, exact: true }).click();
+}
+
+async function pair(host, guest, mode, openReply) {
     await host.getByRole('button', { name: 'Create invitation' }).click();
-    const offer = await host.getByLabel('Your invitation', { exact: true }).inputValue();
-    await guest.getByRole('button', { name: 'Use an invitation' }).click();
-    await guest.getByLabel('Invitation from the first device').fill(offer);
-    await guest.getByRole('button', { name: 'Create reply' }).click();
-    const reply = await guest.getByLabel('Your reply', { exact: true }).inputValue();
-    const field = host.getByLabel('Reply from the second device');
-    await field.fill(JSON.stringify({ ...JSON.parse(reply), room: 'direct-00000000-0000-0000-0000-000000000000' }));
-    await host.getByRole('button', { name: 'Connect devices' }).click();
-    await host.getByRole('alert').filter({ hasText: 'different or expired' }).waitFor();
-    await field.fill(reply);
-    await host.getByRole('button', { name: 'Connect devices' }).click();
+    const offer = await copyLink(host, 'Copy invitation link', 'offer');
+    if (mode === 'scan') {
+        await guest.getByRole('button', { name: 'Use an invitation' }).click();
+        await scan(host, 'Invitation QR code', guest, 'Scan invitation');
+        await scan(guest, 'Reply QR code', host, 'Scan reply');
+    } else {
+        await guest.goto(offer);
+        await guest.getByRole('button', { name: 'Accept invitation' }).click();
+        assert.equal(new URL(guest.url()).hash, '');
+        const reply = await copyLink(guest, 'Copy reply link', 'answer');
+        if (mode === 'link') {
+            const replyTab = await openReply(reply);
+            await replyTab.getByRole('button', { name: 'Return reply to invitation' }).click();
+            await replyTab.getByText('Reply delivered. Return to your original invitation tab.').waitFor();
+            assert.equal(new URL(replyTab.url()).hash, '');
+            await replyTab.close();
+        } else {
+            await host.getByRole('button', { name: 'Paste reply link' }).click();
+            const field = host.getByLabel('Reply link', { exact: true });
+            assert.equal(await field.getAttribute('type'), 'password');
+            await field.fill(offer);
+            await host.getByRole('button', { name: 'Connect devices' }).click();
+            await host.getByRole('alert').filter({ hasText: 'Use the reply link' }).waitFor();
+            await field.fill(reply);
+            await host.getByRole('button', { name: 'Connect devices' }).click();
+        }
+    }
     await Promise.all([host, guest].map(page => page.getByRole('heading', { name: 'Devices paired.' }).waitFor()));
 }
 
@@ -60,16 +116,23 @@ async function transfer(sender, receiver, name, buffer) {
 async function main() {
     const { preview } = await import('vite');
     const server = await preview({ root: path.resolve(__dirname, '..'), preview: { host: '127.0.0.1', port: 0 } });
-    let browser;
+    const browsers = [];
     try {
-        browser = await chromium.launch({ headless: true, executablePath: process.env.PEERLINK_CHROME, args: ['--no-proxy-server'] });
+        for (const executablePath of [process.env.PEERLINK_CHROME, process.env.PEERLINK_SECOND_CHROMIUM || process.env.PEERLINK_CHROME]) {
+            browsers.push(await chromium.launch({ headless: true, executablePath, args: ['--no-proxy-server'] }));
+        }
         const origin = 'http://127.0.0.1:' + server.httpServer.address().port;
         const errors = [];
-        const [host, guest] = await Promise.all([endpoint(browser, origin, errors), endpoint(browser, origin, errors)]);
-        for (let round = 0; round < 2; round++) {
-            await pair(host, guest);
-            await transfer(host, guest, 'repeated.bin', Buffer.alloc(1024 * 1024 + 37, 65));
-            await transfer(guest, host, 'random.bin', randomBytes(1024 * 1024 + 123));
+        const contexts = await Promise.all(browsers.map(browser => browser.newContext({
+            serviceWorkers: 'block', viewport: { width: 390, height: 844 }, permissions: ['clipboard-read', 'clipboard-write'],
+        })));
+        const [host, guest] = await Promise.all(contexts.map(context => endpoint(context, origin, errors)));
+        for (const mode of ['scan', 'link', 'paste']) {
+            await pair(host, guest, mode, reply => endpoint(contexts[0], reply, errors));
+            if (mode !== 'paste') {
+                await transfer(host, guest, 'repeated.bin', Buffer.alloc(1024 * 1024 + 37, 65));
+                await transfer(guest, host, 'random.bin', randomBytes(1024 * 1024 + 123));
+            }
             await Promise.all([host, guest].map(page => page.getByRole('button', { name: 'Leave direct session' }).click()));
             for (const page of [host, guest]) {
                 await page.getByRole('button', { name: 'Create invitation' }).waitFor();
@@ -79,11 +142,12 @@ async function main() {
                 assert.equal(await page.evaluate(() => window.testPeers.filter(ref => ref.deref()).length), 0, 'Closed peer retained after leaving');
                 await cdp.detach();
             }
+            console.log('PASS: ' + mode + ' pairing and cleanup');
         }
         assert.deepEqual(errors, []);
-        console.log('PASS: two serverless pairing cycles, four exact downloads, no external requests or signaling sockets, workers and closed peers released.');
+        console.log('PASS: three serverless pairing cycles, four exact downloads, no external requests or signaling sockets, workers and closed peers released.');
     } finally {
-        await browser?.close();
+        await Promise.all(browsers.map(browser => browser.close()));
         await new Promise(resolve => server.httpServer.close(resolve));
     }
 }
