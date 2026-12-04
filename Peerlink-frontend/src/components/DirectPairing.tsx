@@ -118,12 +118,20 @@ export function DirectPairing({ active, connected, failed, failure, start, finis
         }
     };
     const scanType = step === 'reply' ? 'answer' : 'offer';
+    const title = connected ? 'Devices paired.'
+        : failed ? 'Connection ended.'
+        : step === 'reply' ? 'Waiting for the reply'
+        : step === 'waiting' ? output ? 'Reply ready' : 'Connecting devices…'
+        : 'Pair nearby devices.';
+
     return <section className="connect-card direct-pair" aria-labelledby="direct-title">
         <div className="connect-card-topline"><span className="connect-card-label"><Link2 size={16} /> Direct pairing</span></div>
         <div className="connect-card-intro">
-            <h2 id="direct-title">{connected ? 'Devices paired.' : failed ? 'Connection ended.' : 'Pair nearby devices.'}</h2>
+            <h2 id="direct-title" aria-live="polite">{title}</h2>
             <p>{connected ? 'Send files in either direction. Save received files before leaving this session.'
-                : failed ? failure : 'Connect both devices to the same Wi-Fi or hotspot.'}</p>
+                : failed ? failure
+                : step === 'waiting' && !output ? 'Reply accepted. Keep both tabs open while PeerLink checks the connection.'
+                : 'Connect both devices to the same Wi-Fi or hotspot.'}</p>
         </div>
         {!connected && !failed && <>
             {incomingLink && <div className="direct-code">
@@ -144,8 +152,8 @@ export function DirectPairing({ active, connected, failed, failure, start, finis
                 <button className="btn btn-secondary" disabled={busy} onClick={() => setStep('invite')}>Use an invitation</button>
             </div>}
             {output && <div className="direct-code">
-                <p>{step === 'reply' ? 'Scan this invitation with the second device’s camera, then open PeerLink.'
-                    : 'On the first device, scan this reply from the original invitation screen.'}</p>
+                <p>{step === 'reply' ? 'Open and accept this invitation on the second device. Then scan its reply or paste the reply link here.'
+                    : 'Return this reply to the original invitation tab. Scan it there or copy the reply link and paste it there.'}</p>
                 {output.length <= 2000 && <QRCodeSVG value={output} size={300} level={output.length <= 1500 ? 'M' : 'L'} marginSize={4} role="img" aria-label={outputLabel + ' QR code'} />}
                 {output.length > 2000 && <p>Share or copy the link to open it on the other device.</p>}
                 <div className="direct-actions">
@@ -167,8 +175,7 @@ export function DirectPairing({ active, connected, failed, failure, start, finis
                     <button className="btn btn-primary" type="submit" disabled={busy || !code.trim()}>{step === 'invite' ? 'Accept invitation' : 'Connect devices'}</button>
                 </form>}
             </>}
-            {busy && <p role="status">Preparing the connection…</p>}
-            {step === 'waiting' && <p role="status">Waiting for the devices to connect…</p>}
+            {busy && <p role="status">{step === 'reply' ? 'Checking the reply…' : 'Preparing pairing…'}</p>}
             {error && <p className="connect-input-error" role="alert">{error}</p>}
             <RoomScanDialog isOpen={scanner} onClose={() => setScanner(false)} direct={{ type: scanType, scanned: value => void run(scanType, value) }} />
         </>}

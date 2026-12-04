@@ -949,7 +949,7 @@ export function useP2P() {
         }
     }
     const createPeerSession = (member: Pick<PeerMember, 'peerId' | 'username' | 'avatar' | 'supportsReconnect'>,
-        linkId?: string, onTransportLost?: (session: PeerSession) => void, onTransportConnected?: (session: PeerSession) => void) => {
+        linkId?: string, onTransportLost?: (session: PeerSession, reason: string) => void, onTransportConnected?: (session: PeerSession) => void) => {
         if (sessions.current.has(member.peerId)) return sessions.current.get(member.peerId)!;
         const session: PeerSession = { ...member, supportsReconnect: member.supportsReconnect === true, linkId,
             generation: crypto.randomUUID(), pc: null, engine: null, control: null, data: null, preview: null,
@@ -960,7 +960,7 @@ export function useP2P() {
             incomingCatalog: null, sharedSources: new Map(), lastCatalogFingerprint: '', aliasesByRemoteId: new Map(), remoteFilesByAlias: new Map(),
             pendingHostRanges: new Map(), previewSendChain: Promise.resolve(), receiveClock: { id: '', start: 0, update: 0 } };
         sessions.current.set(session.peerId, session);
-        if (roomMembers.current.has(session.peerId)) setSignalingStatus('negotiating');
+        if (!directPair.current && roomMembers.current.has(session.peerId)) setSignalingStatus('negotiating');
         setMembers(current => current.some(item => item.peerId === member.peerId)
             ? current.map(item => item.peerId === member.peerId ? { ...item, ...member, connectionType: 'disconnected', status: 'connecting' } : item)
             : [...current, { ...member, connectionType: 'disconnected', status: 'connecting' }]);
@@ -1029,7 +1029,7 @@ export function useP2P() {
                 setConnectionType(aggregateConnectionType(liveSessions.map(item => item.connectionType)));
                 setSignalingStatus(liveSessions.length ? 'negotiating' : roomMembers.current.size ? 'unreachable' : 'waiting');
             }
-            if (retry) onTransportLost?.(session);
+            if (retry) onTransportLost?.(session, reason);
         };
         session.dispose = (retry = true, reason = 'transport_closed') => closeSession(retry, reason);
         if (!linkId && !directPair.current) {
@@ -1936,14 +1936,16 @@ export function useP2P() {
         currentRoom.current = room; temporary.current = true;
         const selfId = offer ? 'guest' : 'host';
         selfPeerIdRef.current = selfId; setSelfPeerId(selfId);
-        setRoomId(room); setRoomType('temporary'); setInRoom(true); setConnectionNotice(null);
+        setRoomId(room); setRoomType('temporary'); setInRoom(true); setConnectionNotice(null); setSignalingStatus('waiting');
         const member: PeerMember = { peerId: offer ? 'host' : 'guest', username: validUsername(offer?.name) || 'Nearby device',
             connectionType: 'disconnected', status: 'connecting' };
         roomMembers.current.set(member.peerId, member);
         try {
-            const session = createPeerSession(member, undefined, () => {
+            const session = createPeerSession(member, undefined, (_, reason) => {
                 controller.abort();
-                setConnectionNotice('The devices could not reach each other. Check that both are on the same Wi-Fi or hotspot, then create a new invitation.');
+                setConnectionNotice(reason === 'direct_reply_timeout'
+                    ? 'The first device did not connect in time. Start a new invitation and return the reply to that device promptly.'
+                    : 'The devices could not reach each other. Check that both are on the same Wi-Fi or hotspot, then create a new invitation.');
             });
             const pc = session.pc!;
             if (offer) await pc.setRemoteDescription({ type: 'offer', sdp: offer.sdp });
@@ -1976,6 +1978,7 @@ export function useP2P() {
         controller.signal.throwIfAborted();
         applyPeerProfile('guest', answer.name, undefined);
         if (session.status !== 'connected') {
+            setSignalingStatus('negotiating');
             session.initialNegotiationTimer = window.setTimeout(() => session.dispose?.(true, 'direct_connect_timeout'), 35000);
         }
     };

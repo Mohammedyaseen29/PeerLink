@@ -124,7 +124,7 @@ function App() {
   }, [showingSavedRoom, savedRoomId]);
   const unsupportedBrowser = signalingStatus === "unsupported";
   const showTransferControls = !unsupportedBrowser && signalingStatus !== "full";
-  const showRoomMembers = showTransferControls && members.length > 0;
+  const showRoomMembers = showTransferControls && members.length > 0 && (!isDirectPair || connected);
   const connectionProblem = signalingStatus === "offline" || signalingStatus === "full" || signalingStatus === "unreachable";
   const RoomStatusIcon = connectionProblem || unsupportedBrowser ? WifiOff : signalingStatus === "waiting" ? UserPlus : LoaderCircle;
   const canRetryPeer = members.some(member => member.status === "disconnected" && member.supportsReconnect === true);
