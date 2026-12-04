@@ -71,14 +71,25 @@ async function scan(source, qrName, target, button) {
 async function pair(host, guest, mode, openReply) {
     await host.getByRole('button', { name: 'Create invitation' }).click();
     const offer = await copyLink(host, 'Copy invitation link', 'offer');
+    await host.getByRole('heading', { name: 'Waiting for the reply' }).waitFor();
+    assert.equal(await host.getByRole('region', { name: 'Room members' }).count(), 0);
     if (mode === 'scan') {
         await guest.getByRole('button', { name: 'Use an invitation' }).click();
         await scan(host, 'Invitation QR code', guest, 'Scan invitation');
-        await scan(guest, 'Reply QR code', host, 'Scan reply');
     } else {
         await guest.goto(offer);
         await guest.getByRole('button', { name: 'Accept invitation' }).click();
         assert.equal(new URL(guest.url()).hash, '');
+    }
+    await guest.getByRole('heading', { name: 'Reply ready' }).waitFor();
+    assert.equal(await guest.getByRole('region', { name: 'Room members' }).count(), 0);
+    assert.equal(await host.evaluate(() => {
+        const peer = window.testPeers.at(-1)?.deref();
+        return peer?.signalingState === 'have-local-offer' && peer.remoteDescription === null;
+    }), true, 'The invitation tab must still be waiting for the answer');
+    if (mode === 'scan') {
+        await scan(guest, 'Reply QR code', host, 'Scan reply');
+    } else {
         const reply = await copyLink(guest, 'Copy reply link', 'answer');
         if (mode === 'link') {
             const replyTab = await openReply(reply);
@@ -93,11 +104,13 @@ async function pair(host, guest, mode, openReply) {
             await field.fill(offer);
             await host.getByRole('button', { name: 'Connect devices' }).click();
             await host.getByRole('alert').filter({ hasText: 'Use the reply link' }).waitFor();
+            await host.getByRole('heading', { name: 'Waiting for the reply' }).waitFor();
             await field.fill(reply);
             await host.getByRole('button', { name: 'Connect devices' }).click();
         }
     }
     await Promise.all([host, guest].map(page => page.getByRole('heading', { name: 'Devices paired.' }).waitFor()));
+    await Promise.all([host, guest].map(page => page.getByRole('region', { name: 'Room members' }).getByText('Ready to receive').waitFor()));
 }
 
 async function transfer(sender, receiver, name, buffer) {
