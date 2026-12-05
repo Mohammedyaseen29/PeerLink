@@ -119,7 +119,21 @@ async function pair(host, guest, mode, openReply) {
             await host.getByRole('button', { name: 'Connect devices' }).click();
         }
     }
-    await Promise.all([host, guest].map(page => page.getByRole('heading', { name: 'Devices paired.' }).waitFor()));
+    await Promise.all([host, guest].map(async page => {
+        try { await page.getByRole('heading', { name: 'Devices paired.' }).waitFor({ timeout: 40000 }); }
+        catch (error) {
+            const state = await page.evaluate(() => {
+                const peer = window.testPeers.at(-1)?.deref();
+                return {
+                    heading: document.querySelector('#direct-title')?.textContent,
+                    scanning: Boolean(document.querySelector('dialog[open]')),
+                    signaling: peer?.signalingState,
+                    ice: peer?.iceConnectionState,
+                };
+            });
+            throw new Error(`Offline pairing via ${mode} did not complete: ${JSON.stringify(state)}`, { cause: error });
+        }
+    }));
     await Promise.all([host, guest].map(page => page.getByRole('region', { name: 'Room members' }).getByText('Ready to receive').waitFor()));
 }
 
@@ -151,10 +165,31 @@ async function pairAutomatically(host, guest, scanInApp) {
     }
 }
 
-async function transfer(sender, receiver, name, buffer) {
+async function transfer(sender, receiver, name, buffer, receivedCount, checkProgress = false) {
     await sender.locator('input[type=file]').first().setInputFiles({ name, mimeType: 'application/octet-stream', buffer });
-    await sender.getByRole('button', { name: 'Send selected (1)' }).click();
+    const send = sender.getByRole('button', { name: 'Send selected (1)' }).click();
+    const shortcut = receiver.locator('.mobile-receive-shortcut');
+    if (checkProgress) await Promise.all([send, shortcut.getByText(/^Receiving \d+%$/).waitFor()]);
+    else await send;
     await sender.getByText('Delivery confirmed', { exact: true }).waitFor();
+    if (receivedCount !== undefined) {
+        const status = receivedCount === 1 ? '1 file received' : receivedCount + ' files received';
+        await shortcut.getByText(status, { exact: true }).waitFor();
+        await receiver.evaluate(() => window.scrollTo({ top: 0, behavior: 'instant' }));
+        const button = shortcut.getByRole('button', { name: 'Received files' });
+        assert.ok(await button.evaluate(element => {
+            const rect = element.getBoundingClientRect();
+            return rect.top >= 0 && rect.bottom <= window.innerHeight && rect.left >= 0 && rect.right <= window.innerWidth;
+        }), 'Mobile receive shortcut must be onscreen at the top of the page');
+        await button.click();
+        await receiver.waitForFunction(() => {
+            const area = document.querySelector('#room-received-files');
+            const rect = area?.getBoundingClientRect();
+            const bar = document.querySelector('.mobile-receive-shortcut');
+            return document.activeElement === area && rect.top >= 0 && rect.top < bar.getBoundingClientRect().top;
+        });
+        assert.equal(await receiver.locator('.local-received-files .file-name').first().innerText(), name);
+    }
     const downloadEvent = receiver.waitForEvent('download');
     await receiver.getByRole('button', { name: 'Download ' + name, exact: true }).click();
     const download = await downloadEvent;
@@ -202,14 +237,17 @@ async function main() {
             await Promise.all([host, guest].map(page => page.close()));
             const [first, second] = await Promise.all(contexts.map(context => endpoint(context, origin, errors, signalingUrl)));
             for (const scanInApp of [false, true]) {
+                await second.setViewportSize({ width: scanInApp ? 320 : 390, height: 844 });
                 await pairAutomatically(first, second, scanInApp);
-                await transfer(first, second, 'nearby.bin', Buffer.alloc(512 * 1024 + 7, 53));
+                await transfer(first, second, 'first.bin', randomBytes(1024 * 1024 + 7), 1, true);
+                await transfer(first, second, 'second.bin', Buffer.alloc(512 * 1024 + 7, 53), 2);
+                await transfer(second, first, 'reply.bin', Buffer.alloc(1024, 65), 1);
                 await Promise.all([first, second].map(page => page.getByRole('button', { name: 'Leave direct session' }).click()));
             }
             await first.getByRole('button', { name: 'Online room' }).click();
             await first.getByRole('button', { name: 'Room chat' }).waitFor();
             assert.deepEqual(errors, []);
-            console.log('PASS: direct automatic pairing by QR and link, exact files, no relay, chat only in online rooms.');
+            console.log('PASS: mobile receiving progress and shortcut, two consecutive sends plus a return send in each direct session, exact files, no relay, online-only chat.');
         }
     } finally {
         await Promise.all(browsers.map(browser => browser.close()));

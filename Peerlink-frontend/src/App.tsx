@@ -17,13 +17,14 @@ import { clearRoom as clearStoredRoom, deleteFile as deleteStoredFile, releasePr
 import { getFileMimeType } from "./utils/helpers";
 import type { QueuedFile, RoomType, SignalingStatus } from "./types";
 import { registerPeerLinkServiceWorker } from "./serviceWorker";
-import { CircleAlert, CircleCheck, Clock3, FolderOpen, HardDrive, Info, LoaderCircle, MessageCircle, RefreshCw, ShieldCheck, UserPlus, WifiOff, X } from "lucide-react";
+import { ArrowDown, CircleAlert, CircleCheck, Clock3, FolderDown, FolderOpen, HardDrive, Info, LoaderCircle, MessageCircle, RefreshCw, ShieldCheck, UserPlus, WifiOff, X } from "lucide-react";
 import { parseNearbyInvite, parseRoomInvite } from "./utils/roomInvite";
 import { BrandMark } from "./components/BrandMark";
 import { isReceivedCopy } from "./utils/receivedFiles";
 import { useSavedRooms } from "./hooks/useSavedRooms";
 import { RecentRooms } from "./components/RecentRooms";
 import { DirectPairing } from "./components/DirectPairing";
+import type { ReceivedFilesHandle } from "./components/ReceivedFiles";
 
 const NO_FILES: FileMetadata[] = [];
 
@@ -59,6 +60,8 @@ function getRoomStatusCopy(status: SignalingStatus, roomType: RoomType, canRetry
 }
 
 function App() {
+  const receiveArea = useRef<HTMLDivElement>(null);
+  const receiveLibrary = useRef<ReceivedFilesHandle>(null);
   const [pairingMode, setPairingMode] = useState<'direct' | 'online'>('direct');
   const [appUpdateReady, setAppUpdateReady] = useState(false);
   const serviceWorkerRegistration = useRef<ServiceWorkerRegistration | null>(null);
@@ -127,6 +130,12 @@ function App() {
   const isNearby = isDirectPair || isAssistedPair;
   const showChat = inRoom ? !isNearby : pairingMode === 'online';
   const showRoomMembers = showTransferControls && members.length > 0 && (!isNearby || connected);
+  const activeReceive = showTransferControls ? currentReceivings.find(file => file.status !== "failed") : undefined;
+  const jumpToReceivedFiles = () => {
+    receiveLibrary.current?.showReceived();
+    receiveArea.current?.focus({ preventScroll: true });
+    receiveArea.current?.scrollIntoView({ block: "start" });
+  };
   const connectionProblem = signalingStatus === "offline" || signalingStatus === "full" || signalingStatus === "unreachable";
   const RoomStatusIcon = connectionProblem || unsupportedBrowser ? WifiOff : signalingStatus === "waiting" ? UserPlus : LoaderCircle;
   const canRetryPeer = members.some(member => member.status === "disconnected" && member.supportsReconnect === true);
@@ -340,7 +349,7 @@ function App() {
   }, [visibleReceivedFiles, onlineFiles, sendQueue, previewFile]);
 
   return (
-    <div className="app-container peerlink-app">
+    <div className={`app-container peerlink-app${inRoom ? " has-receive-shortcut" : ""}`}>
       <div className="ambient-light" aria-hidden="true" />
       <Header
         onSettingsClick={() => setIsSettingsOpen(true)}
@@ -453,15 +462,24 @@ function App() {
                 <div className="handoff-guide"><div className="guide-symbol"><BrandMark /></div><h3>A room. Two devices.<br />Everything between you.</h3><p>{showChat ? "Create a temporary room for a quick exchange, or a persistent room to keep your received files on this device." : "Pair with a nearby device to send files and folders."}</p><div className="guide-features"><span><FolderOpen size={14} />Full folders welcome</span>{showChat && <span><MessageCircle size={14} />Chat as you share</span>}</div></div>
               )}
             </div>
-            <div className="incoming-column">
+            <div className="incoming-column" id="room-received-files" role="region" aria-label="Incoming and received files" ref={receiveArea} tabIndex={-1}>
               {showTransferControls && currentReceivings.length > 0 && <ReceiveProgress receivings={currentReceivings} />}
-              <ReceivedFiles files={receivedFiles} onlineFiles={onlineFiles} onDownload={downloadFile} onPreview={handlePreview} onDelete={deleteReceivedFile} onClearRoom={clearRoom} />
+              <ReceivedFiles ref={receiveLibrary} files={receivedFiles} onlineFiles={onlineFiles} onDownload={downloadFile} onPreview={handlePreview} onDelete={deleteReceivedFile} onClearRoom={clearRoom} />
             </div>
           </div>
         </section>}
         </>}
         <footer className="workspace-footer"><span><ShieldCheck size={14} />Encrypted in transit. No account needed.</span><span>{showingSavedRoom ? "Your received files, available in this browser." : "Keep both devices open. We’ll handle the handoff."}</span></footer>
       </main>
+      {inRoom && <div className="mobile-receive-shortcut">
+        <div className="mobile-receive-summary">
+          <span role="status">{receivedFiles.length} {receivedFiles.length === 1 ? "file" : "files"} received</span>
+          {activeReceive && <span>Receiving {activeReceive.progress}%</span>}
+        </div>
+        <button type="button" aria-controls="room-received-files" onClick={jumpToReceivedFiles}>
+          <FolderDown size={18} aria-hidden="true" />Received files<ArrowDown size={14} aria-hidden="true" />
+        </button>
+      </div>}
       {toast && <div className="toast-overlay"><div className={"toast-body toast-" + toast.kind} role={toast.kind === "error" ? "alert" : "status"}>
         <span className="toast-icon">{toast.kind === "success" ? <CircleCheck size={20} /> : toast.kind === "info" ? <Info size={20} /> : <CircleAlert size={20} />}</span>
         <span className="toast-message-text">{toast.message}</span><button type="button" className="toast-dismiss" onClick={dismissToast} aria-label="Dismiss notification"><X size={16} /></button>
