@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useCallback, useImperativeHandle, useMemo, useState, type Ref } from "react";
 import { Archive, Check, ChevronDown, Download, Eye, File, FileAudio, FileImage, FileText, FileVideo, FolderDown, Inbox, LoaderCircle, Search, Trash2, X } from "lucide-react";
 import type { FileMetadata } from "../ProgressDB";
 import { formatBytes, getFileIconType, isPreviewable } from "../utils/helpers";
@@ -14,6 +14,10 @@ interface ReceivedFilesProps {
     onDelete: (file: FileMetadata) => void;
     onClearRoom: () => void;
     previewFirst?: boolean;
+    ref?: Ref<ReceivedFilesHandle>;
+}
+export interface ReceivedFilesHandle {
+    showReceived: () => void;
 }
 const fileIcons = { image: FileImage, video: FileVideo, audio: FileAudio, pdf: FileText, text: FileText, archive: Archive, file: File };
 type FileKind = "all" | "image" | "video" | "document" | "other";
@@ -23,7 +27,7 @@ function matchesKind(file: FileMetadata, kind: FileKind) {
         : kind === "other" ? !["image", "video", "pdf", "text"].includes(type) : type === kind);
 }
 
-export function ReceivedFiles({ files, onlineFiles, onDownload, onPreview, onDelete, onClearRoom, previewFirst = false }: ReceivedFilesProps) {
+export function ReceivedFiles({ files, onlineFiles, onDownload, onPreview, onDelete, onClearRoom, previewFirst = false, ref }: ReceivedFilesProps) {
     const [downloading, setDownloading] = useState<Set<string>>(() => new Set());
     const [previewing, setPreviewing] = useState<string | null>(null);
     const [downloadErrors, setDownloadErrors] = useState<Record<string, string>>({});
@@ -32,8 +36,10 @@ export function ReceivedFiles({ files, onlineFiles, onDownload, onPreview, onDel
     const [kind, setKind] = useState<FileKind>("all");
     const [page, setPage] = useState(0);
     const peerFiles = useMemo(() => filesOnlyOnPeer(files, onlineFiles), [files, onlineFiles]);
+    const localFiles = useMemo(() => [...files].sort((a, b) =>
+        (b.completedAt ?? b.createdAt) - (a.completedAt ?? a.createdAt)), [files]);
     const online = tab === "peer" ? peerFiles.length > 0 : tab === "received" ? false : files.length === 0 && peerFiles.length > 0;
-    const entries = online ? peerFiles : files;
+    const entries = online ? peerFiles : localFiles;
     const filtered = useMemo(() => {
         const search = query.trim().toLocaleLowerCase();
         return entries.filter(file => matchesKind(file, kind) && (!search || `${file.name} ${file.path || ""} ${file.sourceName || ""}`.toLocaleLowerCase().includes(search)));
@@ -51,11 +57,12 @@ export function ReceivedFiles({ files, onlineFiles, onDownload, onPreview, onDel
         catch (error) { setDownloadErrors(current => ({ ...current, [file.fileId]: `Download failed: ${error instanceof Error ? error.message : "Please try again."}` })); }
         finally { setDownloading(current => { const next = new Set(current); next.delete(file.fileId); return next; }); }
     };
-    const selectTab = (next: "received" | "peer") => { setTab(next); setPage(0); setQuery(""); setKind("all"); };
+    const selectTab = useCallback((next: "received" | "peer") => { setTab(next); setPage(0); setQuery(""); setKind("all"); }, []);
+    useImperativeHandle(ref, () => ({ showReceived: () => selectTab("received") }), [selectTab]);
 
     return <section className={`received-files file-library glass-card${previewFirst ? " library-preview-first" : ""}`} aria-label="Received and shared files">
         <div className="library-header">
-            <div className="library-heading"><span className="library-symbol" aria-hidden="true"><FolderDown size={20} /></span><div><h3>Files</h3><p>{entries.length} {entries.length === 1 ? "file" : "files"}{entries.length > 0 && <> <span>·</span> {formatBytes(totalSize)}</>}</p></div></div>
+            <div className="library-heading"><span className="library-symbol" aria-hidden="true"><FolderDown size={20} /></span><div><h3>{online ? "Files on peer" : "Received files"}</h3><p>{entries.length} {entries.length === 1 ? "file" : "files"}{entries.length > 0 && <> <span>·</span> {formatBytes(totalSize)}</>}</p></div></div>
             {!online && files.length > 0 && <button type="button" className="library-clear" onClick={onClearRoom} aria-label="Clear stored files for this room" title="Clear saved copies in this room"><Trash2 size={15} /><span>Clear saved</span></button>}
         </div>
         {peerFiles.length > 0 && <div className="library-tabs" role="group" aria-label="File location">

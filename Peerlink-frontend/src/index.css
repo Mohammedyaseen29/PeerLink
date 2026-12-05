@@ -204,6 +204,7 @@ h1 > span { color: #c4f55a; }
 .toast-overlay { position: fixed; bottom: 28px; inset-inline: 20px; z-index: 200; display: flex; justify-content: center; pointer-events: none; }
 .toast-body { display: inline-flex; align-items: center; gap: 10px; padding: 14px 20px; max-width: 640px; border: 1px solid #647c48; border-radius: 14px; background: #2c3c20; color: #dfefcb; box-shadow: 0 12px 40px #0004; font-size: .875rem; text-align: left; pointer-events: auto; animation: toast-in 300ms cubic-bezier(.2,.8,.2,1); }
 .toast-body svg { color: #c4f55a; }
+.mobile-receive-shortcut { display: none; }
 .circular-progress { position: relative; flex: none; }
 .progress-text { position: absolute; inset: 0; display: grid; place-items: center; }
 @keyframes reveal-up { from { opacity: 0; transform: translateY(18px); } to { opacity: 1; transform: translateY(0); } }
@@ -235,6 +236,39 @@ h1 > span { color: #c4f55a; }
     .room-column { order: 0; } .send-column { order: 1; }
     .handoff-guide { padding: 6px 4px 20px; }
     .guide-features { margin-top: 16px; }
+    .has-receive-shortcut .main-content { padding-bottom: calc(96px + env(safe-area-inset-bottom)); }
+    .has-receive-shortcut .toast-overlay { bottom: calc(78px + env(safe-area-inset-bottom)); }
+    .mobile-receive-shortcut {
+        position: fixed;
+        z-index: 40;
+        bottom: 0;
+        inset-inline: 0;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 8px max(14px, env(safe-area-inset-right)) calc(8px + env(safe-area-inset-bottom)) max(14px, env(safe-area-inset-left));
+        border-top: 1px solid #47543b;
+        background: #1a201a;
+        box-shadow: 0 -6px 20px #0004;
+    }
+    .mobile-receive-summary { display: grid; gap: 2px; color: #dce9cf; font-size: .75rem; }
+    .mobile-receive-summary > span + span { color: #c4f55a; }
+    .mobile-receive-shortcut button {
+        display: inline-flex;
+        align-items: center;
+        gap: 7px;
+        min-height: 44px;
+        flex-shrink: 0;
+        padding: 6px 10px;
+        border: 1px solid #526c3c;
+        border-radius: 9px;
+        color: #e2f7c7;
+        background: #2c3c23;
+        font-size: .8125rem;
+    }
+    .mobile-receive-shortcut button:focus-visible,
+    #room-received-files:focus-visible { outline: 2px solid #c4f55a; outline-offset: 3px; }
 }
 @media (max-width: 500px) {
     .app-header { min-height: 82px; gap: 12px; padding: 18px 20px; flex-wrap: wrap; }

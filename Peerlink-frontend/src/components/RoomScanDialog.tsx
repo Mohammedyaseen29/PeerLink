@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Camera, LoaderCircle, QrCode, RefreshCw, X } from "lucide-react";
-import { parseRoomInvite, type RoomInvite } from "../utils/roomInvite";
+import { parseNearbyInvite, parseRoomInvite, type RoomInvite } from "../utils/roomInvite";
 import { pairLinkType, parsePairCode } from "../connection/directPairing";
 import "./room.css";
 
@@ -134,7 +134,8 @@ export function RoomScanDialog({ isOpen, onClose, onScanned, direct }: RoomScanD
         let accept: () => void;
         if (pairing) {
           try {
-            if (pairLinkType(result.data) !== pairing.type) parsePairCode(result.data, pairing.type);
+            const nearby = pairing.type === 'offer' && parseNearbyInvite(result.data);
+            if (!nearby && pairLinkType(result.data) !== pairing.type) parsePairCode(result.data, pairing.type);
           }
           catch { setScanError(`Scan the direct pairing ${pairing.type === 'offer' ? 'invitation' : 'reply'} on the other device.`); return; }
           accept = () => pairing.scanned(result.data);

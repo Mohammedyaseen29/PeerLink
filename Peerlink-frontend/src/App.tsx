@@ -17,13 +17,14 @@ import { clearRoom as clearStoredRoom, deleteFile as deleteStoredFile, releasePr
 import { getFileMimeType } from "./utils/helpers";
 import type { QueuedFile, RoomType, SignalingStatus } from "./types";
 import { registerPeerLinkServiceWorker } from "./serviceWorker";
-import { CircleAlert, CircleCheck, Clock3, FolderOpen, HardDrive, Info, LoaderCircle, MessageCircle, RefreshCw, ShieldCheck, UserPlus, WifiOff, X } from "lucide-react";
-import { parseRoomInvite } from "./utils/roomInvite";
+import { ArrowDown, CircleAlert, CircleCheck, Clock3, FolderDown, FolderOpen, HardDrive, Info, LoaderCircle, MessageCircle, RefreshCw, ShieldCheck, UserPlus, WifiOff, X } from "lucide-react";
+import { parseNearbyInvite, parseRoomInvite } from "./utils/roomInvite";
 import { BrandMark } from "./components/BrandMark";
 import { isReceivedCopy } from "./utils/receivedFiles";
 import { useSavedRooms } from "./hooks/useSavedRooms";
 import { RecentRooms } from "./components/RecentRooms";
 import { DirectPairing } from "./components/DirectPairing";
+import type { ReceivedFilesHandle } from "./components/ReceivedFiles";
 
 const NO_FILES: FileMetadata[] = [];
 
@@ -59,6 +60,8 @@ function getRoomStatusCopy(status: SignalingStatus, roomType: RoomType, canRetry
 }
 
 function App() {
+  const receiveArea = useRef<HTMLDivElement>(null);
+  const receiveLibrary = useRef<ReceivedFilesHandle>(null);
   const [pairingMode, setPairingMode] = useState<'direct' | 'online'>('direct');
   const [appUpdateReady, setAppUpdateReady] = useState(false);
   const serviceWorkerRegistration = useRef<ServiceWorkerRegistration | null>(null);
@@ -87,7 +90,7 @@ function App() {
     toast,
     setRoomId,
     join,
-    isDirectPair, startDirectPair, finishDirectPair,
+    isDirectPair, isAssistedPair, startDirectPair, finishDirectPair,
     leaveRoom,
     retryConnection,
     retryPeerConnection,
@@ -124,11 +127,26 @@ function App() {
   }, [showingSavedRoom, savedRoomId]);
   const unsupportedBrowser = signalingStatus === "unsupported";
   const showTransferControls = !unsupportedBrowser && signalingStatus !== "full";
-  const showRoomMembers = showTransferControls && members.length > 0 && (!isDirectPair || connected);
+  const isNearby = isDirectPair || isAssistedPair;
+  const showChat = inRoom ? !isNearby : pairingMode === 'online';
+  const showRoomMembers = showTransferControls && members.length > 0 && (!isNearby || connected);
+  const activeReceive = showTransferControls ? currentReceivings.find(file => file.status !== "failed") : undefined;
+  const jumpToReceivedFiles = () => {
+    receiveLibrary.current?.showReceived();
+    receiveArea.current?.focus({ preventScroll: true });
+    receiveArea.current?.scrollIntoView({ block: "start" });
+  };
   const connectionProblem = signalingStatus === "offline" || signalingStatus === "full" || signalingStatus === "unreachable";
   const RoomStatusIcon = connectionProblem || unsupportedBrowser ? WifiOff : signalingStatus === "waiting" ? UserPlus : LoaderCircle;
   const canRetryPeer = members.some(member => member.status === "disconnected" && member.supportsReconnect === true);
   const { title: roomStatusTitle, message: roomStatusMessage } = getRoomStatusCopy(signalingStatus, roomType, canRetryPeer);
+  const connectNearby = (room?: string) => {
+    if (!window.isSecureContext || typeof RTCPeerConnection !== 'function') {
+      notifyError('Open PeerLink over HTTPS in a browser with WebRTC support.');
+      return;
+    }
+    join(room ?? `nearby-${crypto.randomUUID()}`, 'temporary', true);
+  };
   const inRoomRef = useRef(inRoom);
   inRoomRef.current = inRoom;
   const inviteAttempted = useRef(false);
@@ -147,8 +165,9 @@ function App() {
       if (fromNavigation) inviteAttempted.current = false;
       if (inviteAttempted.current) return;
 
+      const nearbyRoom = parseNearbyInvite(window.location.href);
       const invite = parseRoomInvite(window.location.href);
-      if (!invite) return;
+      if (!nearbyRoom && !invite) return;
       timer = window.setTimeout(() => {
         timer = null;
         if (inRoomRef.current) {
@@ -159,7 +178,11 @@ function App() {
 
         inviteAttempted.current = true;
         window.history.replaceState(window.history.state, "", `${window.location.pathname}${window.location.search}`);
-        join(invite.roomId, invite.roomType);
+        if (nearbyRoom) {
+          setPairingMode('direct');
+          setSavedRoomId(null);
+          join(nearbyRoom, 'temporary', true);
+        } else if (invite) join(invite.roomId, invite.roomType);
       }, 0);
     };
     const handleNavigation = () => scheduleInvite(true);
@@ -326,7 +349,7 @@ function App() {
   }, [visibleReceivedFiles, onlineFiles, sendQueue, previewFile]);
 
   return (
-    <div className="app-container peerlink-app">
+    <div className={`app-container peerlink-app${inRoom ? " has-receive-shortcut" : ""}`}>
       <div className="ambient-light" aria-hidden="true" />
       <Header
         onSettingsClick={() => setIsSettingsOpen(true)}
@@ -336,6 +359,7 @@ function App() {
         username={username}
         avatar={settings.avatar}
         isChatOpen={isChatOpen}
+        showChat={showChat}
       />
       <main className="main-content" id="transfer-workspace">
         {appUpdateReady && (
@@ -382,8 +406,11 @@ function App() {
               <button className="btn btn-secondary" aria-pressed={pairingMode === 'direct'} onClick={() => setPairingMode('direct')}>Direct pairing</button>
               <button className="btn btn-secondary" aria-pressed={pairingMode === 'online'} onClick={() => setPairingMode('online')}>Online room</button>
             </div>}
-            {isDirectPair || (!inRoom && pairingMode === 'direct') ? <DirectPairing key={connectionFormKey}
-              active={isDirectPair} connected={connected} failed={signalingStatus === 'unreachable'} failure={connectionNotice} start={startDirectPair}
+            {isNearby || (!inRoom && pairingMode === 'direct') ? <DirectPairing key={connectionFormKey}
+              active={isNearby} connected={connected} failed={signalingStatus === 'unreachable'} failure={connectionNotice} start={startDirectPair}
+              assistedRoom={isAssistedPair ? roomId : null} status={signalingStatus}
+              connectNearby={connectNearby}
+              retrySetup={retryConnection}
               finish={finishDirectPair} leave={() => { handleClosePreview(); leaveRoom(); }} /> : <RoomConnection
               key={connectionFormKey}
               roomId={roomId}
@@ -411,7 +438,7 @@ function App() {
           </div>
         </div>
         {!inRoom && <RecentRooms rooms={savedRooms.rooms} loading={savedRooms.loading} error={savedRooms.error} onRetry={() => void savedRooms.refresh()} onOpen={id => { handleClosePreview(); setSavedRoomId(id); }} />}
-        {inRoom && !isDirectPair && (!connected || signalingStatus === "offline") && (
+        {inRoom && !isNearby && (!connected || signalingStatus === "offline") && (
           <section className={"room-status workspace-room-status " + (connectionProblem ? "room-status-offline" : unsupportedBrowser ? "room-status-local" : "")} aria-label="Connection status">
             <div className="room-status-icon" aria-hidden="true"><RoomStatusIcon size={19} className={RoomStatusIcon === LoaderCircle ? "room-status-spinner" : undefined} /></div>
             <div className="room-status-copy" role="status" aria-live="polite">
@@ -427,29 +454,38 @@ function App() {
         {(inRoom || savedRooms.rooms.length === 0) && <section className="activity-section" aria-labelledby="activity-title">
           <div className="activity-heading">
             <div><span className="eyebrow">THE SHARED SPACE</span><h2 id="activity-title">In the room.</h2></div>
-            <button type="button" className="activity-chat-link" onClick={() => setIsChatOpen(true)}><MessageCircle size={16} /><span>Room chat</span>{unreadCount > 0 && <span className="activity-unread">{unreadCount}</span>}</button>
+            {showChat && <button type="button" className="activity-chat-link" onClick={() => setIsChatOpen(true)}><MessageCircle size={16} /><span>Room chat</span>{unreadCount > 0 && <span className="activity-unread">{unreadCount}</span>}</button>}
           </div>
           <div className="transfer-workspace">
             <div className="outgoing-column">
               {sendQueue.length ? <SendQueue queue={sendQueue} onPause={pauseSending} onResume={resumeSending} onRetry={retrySending} onRemove={removeFromQueue} onClearAll={clearAllQueue} onPreview={handleQueuedPreview} /> : (
-                <div className="handoff-guide"><div className="guide-symbol"><BrandMark /></div><h3>A room. Two devices.<br />Everything between you.</h3><p>Create a temporary room for a quick exchange, or a persistent room to keep your received files on this device.</p><div className="guide-features"><span><FolderOpen size={14} />Full folders welcome</span><span><MessageCircle size={14} />Chat as you share</span></div></div>
+                <div className="handoff-guide"><div className="guide-symbol"><BrandMark /></div><h3>A room. Two devices.<br />Everything between you.</h3><p>{showChat ? "Create a temporary room for a quick exchange, or a persistent room to keep your received files on this device." : "Pair with a nearby device to send files and folders."}</p><div className="guide-features"><span><FolderOpen size={14} />Full folders welcome</span>{showChat && <span><MessageCircle size={14} />Chat as you share</span>}</div></div>
               )}
             </div>
-            <div className="incoming-column">
+            <div className="incoming-column" id="room-received-files" role="region" aria-label="Incoming and received files" ref={receiveArea} tabIndex={-1}>
               {showTransferControls && currentReceivings.length > 0 && <ReceiveProgress receivings={currentReceivings} />}
-              <ReceivedFiles files={receivedFiles} onlineFiles={onlineFiles} onDownload={downloadFile} onPreview={handlePreview} onDelete={deleteReceivedFile} onClearRoom={clearRoom} />
+              <ReceivedFiles ref={receiveLibrary} files={receivedFiles} onlineFiles={onlineFiles} onDownload={downloadFile} onPreview={handlePreview} onDelete={deleteReceivedFile} onClearRoom={clearRoom} />
             </div>
           </div>
         </section>}
         </>}
         <footer className="workspace-footer"><span><ShieldCheck size={14} />Encrypted in transit. No account needed.</span><span>{showingSavedRoom ? "Your received files, available in this browser." : "Keep both devices open. We’ll handle the handoff."}</span></footer>
       </main>
+      {inRoom && <div className="mobile-receive-shortcut">
+        <div className="mobile-receive-summary">
+          <span role="status">{receivedFiles.length} {receivedFiles.length === 1 ? "file" : "files"} received</span>
+          {activeReceive && <span>Receiving {activeReceive.progress}%</span>}
+        </div>
+        <button type="button" aria-controls="room-received-files" onClick={jumpToReceivedFiles}>
+          <FolderDown size={18} aria-hidden="true" />Received files<ArrowDown size={14} aria-hidden="true" />
+        </button>
+      </div>}
       {toast && <div className="toast-overlay"><div className={"toast-body toast-" + toast.kind} role={toast.kind === "error" ? "alert" : "status"}>
         <span className="toast-icon">{toast.kind === "success" ? <CircleCheck size={20} /> : toast.kind === "info" ? <Info size={20} /> : <CircleAlert size={20} />}</span>
         <span className="toast-message-text">{toast.message}</span><button type="button" className="toast-dismiss" onClick={dismissToast} aria-label="Dismiss notification"><X size={16} /></button>
       </div></div>}
       {previewFile && <FilePreviewModal file={previewFile} previewUrl={previewUrl} error={previewError} onRetry={() => void handlePreview(previewFile)} onError={setPreviewError} onClose={handleClosePreview} />}
-      <ChatPanel isOpen={isChatOpen} onClose={() => setIsChatOpen(false)} messages={chatMessages} selfPeerId={selfPeerId} username={username} avatar={settings.avatar} onSendMessage={sendChatMessage} connected={connected} roomId={inRoom ? roomId : ""} members={members} />
+      {showChat && <ChatPanel isOpen={isChatOpen} onClose={() => setIsChatOpen(false)} messages={chatMessages} selfPeerId={selfPeerId} username={username} avatar={settings.avatar} onSendMessage={sendChatMessage} connected={connected} roomId={inRoom ? roomId : ""} members={members} />}
       <SettingsModal isOpen={isSettingsOpen} onClose={() => setIsSettingsOpen(false)} settings={settings} username={username} avatar={settings.avatar} onUpdateSettings={updateSettings} />
     </div>
   );

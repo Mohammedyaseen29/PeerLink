@@ -380,6 +380,7 @@ export function useP2P() {
     const sessions = useRef(new Map<string, PeerSession>());
     const roomMembers = useRef(new Map<string, PeerMember>());
     const directPair = useRef<AbortController | null>(null);
+    const assistedPair = useRef(false);
     const selfPeerIdRef = useRef('');
     const selectedPeerIdsRef = useRef<string[]>([]);
     const activeRecipientTransfers = useRef(new Set<string>());
@@ -1185,6 +1186,7 @@ export function useP2P() {
                     return;
                 }
                 if (msg.type === 'preview_range_cancel') { if (typeof msg.requestId === 'string') session.pendingHostRanges.get(msg.requestId)?.abort(); return; }
+                if ((directPair.current || assistedPair.current) && (msg.type === 'chat' || msg.type === 'chat_ack')) return;
                 if (msg.type === 'chat') {
                     if (typeof msg.id !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(msg.id) || typeof msg.content !== 'string' ||
                         !msg.content.trim() || msg.content.length > 4000) return;
@@ -1226,13 +1228,15 @@ export function useP2P() {
         return session;
     };
 
-    const join = (newRoomId: string, newRoomType: RoomType = 'persistent') => {
+    const join = (newRoomId: string, newRoomType: RoomType = 'persistent', nearby = false) => {
         const room = newRoomId.trim();
         if (!room || ws.current || directPair.current) return;
         const rtcAvailable = typeof RTCPeerConnection === 'function';
         const joinGeneration = ++roomJoinGeneration.current;
         lastConnectionFailure.current = null; setConnectionNotice(null);
-        iceServersRef.current = ICE_SERVER_OVERRIDE ?? DEFAULT_ICE_SERVERS;
+        assistedPair.current = nearby;
+        if (nearby) setIsChatOpen(false);
+        iceServersRef.current = nearby ? [] : ICE_SERVER_OVERRIDE ?? DEFAULT_ICE_SERVERS;
         currentRoom.current = room; temporary.current = newRoomType === 'temporary';
         setRoomId(room); setRoomType(newRoomType); setInRoom(true); setHasPeer(false); setSignalingStatus(rtcAvailable ? 'connecting' : 'unsupported');
         setSelfPeerId(''); selfPeerIdRef.current = ''; setMembers([]); setSelectedPeerIds([]); updateCurrentReceivings(() => []);
@@ -1311,7 +1315,7 @@ export function useP2P() {
             if (temporary.current) {
                 void clearTemporaryFiles(room).then(() => { if (currentRoom.current === room) replaceReceivedFiles([]); })
                     .catch(error => showToast(`Unable to remove temporary files: ${String(error)}`));
-                setInRoom(false);
+                if (!nearby) setInRoom(false);
             }
         };
         const handleRoomFull = (message: string) => {
@@ -1559,7 +1563,7 @@ export function useP2P() {
             if (temporary.current) {
                 void clearTemporaryFiles(room).then(() => { if (currentRoom.current === room) replaceReceivedFiles([]); })
                     .catch(error => showToast(`Unable to remove temporary files: ${String(error)}`));
-                setInRoom(false);
+                if (!nearby) setInRoom(false);
             }
         };
         socket.onmessage = ({ data: text }) => {
@@ -1614,7 +1618,7 @@ export function useP2P() {
                     if (msg.protocolVersion !== 2 || typeof msg.peerId !== 'string' || !Array.isArray(msg.peers)) { failSignaling('The signaling server returned an incompatible room response.'); return; }
                     // Resolve deployment credentials before creating any peer connection.
                     // Keep a working build-time override for existing installations.
-                    if (!ICE_SERVER_OVERRIDE && msg.iceServers !== undefined) {
+                    if (!nearby && !ICE_SERVER_OVERRIDE && msg.iceServers !== undefined) {
                         try { iceServersRef.current = parseIceServers(msg.iceServers); }
                         catch { recordTransferDiagnostic('ice_configuration', 'invalid_server_config'); }
                     }
@@ -1628,7 +1632,7 @@ export function useP2P() {
                         try { send({ type: 'profile_update', username: identityRef.current, avatar: options.current.avatar }); }
                         catch { showToast('Your profile could not be synced to the room yet.', 'error'); }
                     }
-                    const confirmedType: RoomType = msg.roomType === 'temporary' ? 'temporary' : 'persistent';
+                    const confirmedType: RoomType = nearby || msg.roomType === 'temporary' ? 'temporary' : 'persistent';
                     temporary.current = confirmedType === 'temporary'; setRoomType(confirmedType); setInRoom(true);
                     if (firstJoin && confirmedType === 'temporary') {
                         await clearTemporaryFiles(room);
@@ -1731,13 +1735,20 @@ export function useP2P() {
                     if (linkId && !session.linkId) session.linkId = linkId;
                     try {
                         if (msg.type === 'ice_candidate') {
+                            const candidate = msg.payload as RTCIceCandidateInit | undefined;
+                            if (nearby && (typeof candidate?.candidate !== 'string' ||
+                                (candidate.candidate !== '' && iceCandidateType(candidate) !== 'host'))) return;
                             if (peer.remoteDescription) {
                                 queueRemoteCandidate(session, msg.payload as RTCIceCandidateInit);
                             } else if (session.candidates.length < MAX_PENDING_ICE_CANDIDATES) {
                                 session.candidates.push(msg.payload as RTCIceCandidateInit);
                             }
                         } else {
-                            await peer.setRemoteDescription(msg.payload as RTCSessionDescriptionInit);
+                            const description = msg.payload as RTCSessionDescriptionInit;
+                            const directSdp = nearby && typeof description?.sdp === 'string'
+                                ? description.sdp.replace(/^a=candidate:.*\btyp (?!host(?:\s|$))\S+[^\r\n]*\r?\n?/gm, '')
+                                : undefined;
+                            await peer.setRemoteDescription(directSdp === undefined ? description : { ...description, sdp: directSdp });
                             if (socket !== ws.current || sessions.current.get(session.peerId) !== session) return;
                             if (msg.type === 'offer') {
                                 await peer.setLocalDescription(await peer.createAnswer());
@@ -1761,7 +1772,7 @@ export function useP2P() {
     const retryConnection = () => {
         if (directPair.current) return;
         if (ws.current) { ws.current.wake(); return; }
-        if (currentRoom.current && !ws.current) join(currentRoom.current, temporary.current ? 'temporary' : 'persistent');
+        if (currentRoom.current && !ws.current) join(currentRoom.current, temporary.current ? 'temporary' : 'persistent', assistedPair.current);
     };
     const retryPeerConnection = useCallback((peerId: string) => retryPeerRef.current(peerId), []);
 
@@ -1901,6 +1912,7 @@ export function useP2P() {
         const wasTemporary = temporary.current;
         directPair.current?.abort();
         directPair.current = null;
+        assistedPair.current = false;
         const socket = ws.current;
         clearSignalingMonitor.current();
         ws.current = null;
@@ -1932,6 +1944,7 @@ export function useP2P() {
         const room = offer?.room ?? `direct-${crypto.randomUUID()}`;
         const controller = new AbortController();
         directPair.current = controller;
+        setIsChatOpen(false);
         iceServersRef.current = [];
         currentRoom.current = room; temporary.current = true;
         const selfId = offer ? 'guest' : 'host';
@@ -2000,6 +2013,7 @@ export function useP2P() {
         previewBroker.current?.cancelFile(fileId, 'Preview closed.');
     }, []);
     const sendChatMessage = (content: string) => {
+        if (directPair.current || assistedPair.current) return;
         const targets = [...sessions.current.values()].filter(session => session.status === 'connected' && session.control?.readyState === 'open');
         const trimmed = content.trim();
         if (!trimmed || !targets.length) return;
@@ -2154,7 +2168,7 @@ export function useP2P() {
     return { roomId, roomType, connected, connectionType, signalingStatus, connectionNotice, sendQueue, receivedFiles, onlineFiles, currentReceiving, currentReceivings,
         members, selectedPeerIds, setSelectedPeerIds, selfPeerId,
         connectionFormKey, chatMessages, unreadCount, settings, username, isChatOpen, isSettingsOpen, inRoom, hasPeer, toast,
-        setRoomId, join, startDirectPair, finishDirectPair, isDirectPair: directPair.current !== null, retryConnection, leaveRoom, addFilesToQueue, pauseSending, resumeSending, retrySending, removeFromQueue, clearAllQueue,
+        setRoomId, join, startDirectPair, finishDirectPair, isDirectPair: directPair.current !== null, isAssistedPair: assistedPair.current, retryConnection, leaveRoom, addFilesToQueue, pauseSending, resumeSending, retrySending, removeFromQueue, clearAllQueue,
         retryPeerConnection,
         downloadFile, clearRoom, deleteReceivedFile, openPreview, closePreview, sendChatMessage, markChatRead, updateSettings, setIsChatOpen,
         setIsSettingsOpen, generateRoomId, dismissToast, notifyError: showToast, transferMetrics: syncAggregateMetrics(), getTransferDiagnostics };
