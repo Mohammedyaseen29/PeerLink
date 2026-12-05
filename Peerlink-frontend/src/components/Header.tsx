@@ -11,9 +11,10 @@ interface HeaderProps {
     username: string;
     avatar: string;
     isChatOpen?: boolean;
+    showChat?: boolean;
 }
 
-export function Header({ onSettingsClick, onChatClick, unreadCount, connected, username, avatar, isChatOpen }: HeaderProps) {
+export function Header({ onSettingsClick, onChatClick, unreadCount, connected, username, avatar, isChatOpen, showChat = true }: HeaderProps) {
     return (
         <header className="app-header">
             <a className="logo" href="/" aria-label="PeerLink home">
@@ -22,7 +23,7 @@ export function Header({ onSettingsClick, onChatClick, unreadCount, connected, u
             </a>
             <nav className="header-nav" aria-label="Workspace">
                 <a href="#transfer-workspace" className="nav-link active" aria-current="page">Transfer</a>
-                <ChatToggleButton unreadCount={unreadCount} onClick={onChatClick} isOpen={isChatOpen} />
+                {showChat && <ChatToggleButton unreadCount={unreadCount} onClick={onChatClick} isOpen={isChatOpen} />}
             </nav>
             <div className="header-account">
                 <span className={`header-connection ${connected ? "is-connected" : ""}`}>

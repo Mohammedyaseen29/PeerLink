@@ -4,12 +4,11 @@
 
 Open the same HTTPS PeerLink site on both devices and connect them to the same Wi-Fi or hotspot. Keep the original invitation tab open until both devices connect.
 
-1. On the first device, choose **Create invitation**.
-2. On the second, scan the invitation with the phone camera and open the PeerLink link. Choose **Accept invitation**. You can also choose **Use an invitation** in PeerLink and scan or paste the copied invitation link there.
-3. In the original invitation tab, choose **Scan reply** and scan the QR from the second device. For a device without a camera, copy the reply link on the second device, then choose **Paste reply link** on the first and connect. If the reply link opens in a second tab on the first device, choose **Return reply to invitation**.
-4. Once both devices show **Devices paired**, either device can send files.
+1. In **Direct pairing** on the first device, choose **Show pairing QR**.
+2. Scan and open the link on the second device. PeerLink connects automatically. You can also copy the link and open it on the second device.
+3. Once both devices show **Devices paired**, either device can send files.
 
-After the app loads, direct pairing uses local WebRTC candidates and exchanges connection details through the two codes. It uses no signaling server, STUN provider, TURN relay or file host. The network must allow the devices to reach each other. Download the files you want to keep before leaving this temporary session. **Online room** remains available for hosted discovery and relay-assisted connections.
+The PeerLink room service exchanges the WebRTC handshake. Files travel directly between devices using local network candidates. Direct pairing has no chat or file relay. Download the files you want to keep before leaving this temporary session. If the service is unavailable, choose **Pair offline** and exchange an invitation and reply using the prompts on both devices. **Online room** supports chat and relay-assisted connections.
 
 ## Transfer speed
 

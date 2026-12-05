@@ -1,14 +1,24 @@
-// Build the frontend first, then run this with the same Playwright setup as the other browser suites.
+// Build the frontend first. To also check automatic pairing, build with VITE_SIGNALING_SERVER_URL
+// pointing to a local signaling server and run with PEERLINK_TEST_SIGNALING_URL set to the same URL.
 const assert = require('node:assert/strict');
 const { randomBytes } = require('node:crypto');
 const path = require('node:path');
 const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
 
-async function endpoint(context, url, errors) {
+async function endpoint(context, url, errors, signalingUrl) {
     const page = await context.newPage();
     const origin = new URL(url).origin;
     page.on('pageerror', error => errors.push(error.message));
-    page.on('websocket', () => errors.push('Direct pairing opened a signaling socket'));
+    page.on('websocket', socket => {
+        if (socket.url() !== signalingUrl) errors.push('Direct pairing opened an unexpected signaling socket');
+        socket.on('framesent', ({ payload }) => {
+            if (typeof payload !== 'string') errors.push('Direct pairing sent binary data through signaling');
+            else if (!['join', 'profile_update', 'offer', 'answer', 'ice_candidate', 'sync', 'heartbeat',
+                'reconnect_request', 'reconnect', 'leave'].includes(JSON.parse(payload).type)) {
+                errors.push('Unexpected message type on the signaling socket');
+            }
+        });
+    });
     await page.route(/^https?:/, route => {
         if (new URL(route.request().url()).origin === origin) return route.continue();
         errors.push('Unexpected external request');
@@ -69,7 +79,7 @@ async function scan(source, qrName, target, button) {
 }
 
 async function pair(host, guest, mode, openReply) {
-    await host.getByRole('button', { name: 'Create invitation' }).click();
+    await host.getByRole('button', { name: 'Pair offline' }).click();
     const offer = await copyLink(host, 'Copy invitation link', 'offer');
     await host.getByRole('heading', { name: 'Waiting for the reply' }).waitFor();
     assert.equal(await host.getByRole('region', { name: 'Room members' }).count(), 0);
@@ -113,6 +123,34 @@ async function pair(host, guest, mode, openReply) {
     await Promise.all([host, guest].map(page => page.getByRole('region', { name: 'Room members' }).getByText('Ready to receive').waitFor()));
 }
 
+async function pairAutomatically(host, guest, scanInApp) {
+    await host.getByRole('button', { name: 'Show pairing QR' }).click();
+    await host.getByRole('heading', { name: 'Scan to pair' }).waitFor();
+    if (scanInApp) {
+        await guest.getByRole('button', { name: 'Use an invitation' }).click();
+        await scan(host, 'Pairing QR code', guest, 'Scan invitation');
+    } else {
+        await host.getByRole('button', { name: 'Copy pairing link' }).click();
+        await host.getByRole('button', { name: 'Copied' }).waitFor();
+        const invite = await host.evaluate(() => navigator.clipboard.readText());
+        assert.match(new URL(invite).hash, /^#nearby=nearby-[a-f0-9-]{36}$/);
+        await guest.goto(invite);
+    }
+    for (const page of [host, guest]) {
+        await page.getByRole('heading', { name: 'Devices paired.' }).waitFor({ timeout: 45000 });
+        assert.equal(await page.getByRole('button', { name: 'Scan reply' }).count(), 0);
+        assert.equal(await page.getByRole('button', { name: /chat/i }).count(), 0);
+        const candidateTypes = await page.evaluate(async () => {
+            const peer = window.testPeers.at(-1)?.deref();
+            const stats = await peer.getStats();
+            const transport = [...stats.values()].find(report => report.selectedCandidatePairId);
+            const pair = stats.get(transport.selectedCandidatePairId);
+            return [stats.get(pair.localCandidateId).candidateType, stats.get(pair.remoteCandidateId).candidateType];
+        });
+        assert.ok(candidateTypes.every(type => type === 'host' || type === 'prflx'), candidateTypes.join(', '));
+    }
+}
+
 async function transfer(sender, receiver, name, buffer) {
     await sender.locator('input[type=file]').first().setInputFiles({ name, mimeType: 'application/octet-stream', buffer });
     await sender.getByRole('button', { name: 'Send selected (1)' }).click();
@@ -148,7 +186,7 @@ async function main() {
             }
             await Promise.all([host, guest].map(page => page.getByRole('button', { name: 'Leave direct session' }).click()));
             for (const page of [host, guest]) {
-                await page.getByRole('button', { name: 'Create invitation' }).waitFor();
+                await page.getByRole('button', { name: 'Show pairing QR' }).waitFor();
                 assert.equal(page.workers().length, 0);
                 const cdp = await page.context().newCDPSession(page);
                 await cdp.send('HeapProfiler.collectGarbage');
@@ -159,6 +197,20 @@ async function main() {
         }
         assert.deepEqual(errors, []);
         console.log('PASS: three serverless pairing cycles, four exact downloads, no external requests or signaling sockets, workers and closed peers released.');
+        const signalingUrl = process.env.PEERLINK_TEST_SIGNALING_URL;
+        if (signalingUrl) {
+            await Promise.all([host, guest].map(page => page.close()));
+            const [first, second] = await Promise.all(contexts.map(context => endpoint(context, origin, errors, signalingUrl)));
+            for (const scanInApp of [false, true]) {
+                await pairAutomatically(first, second, scanInApp);
+                await transfer(first, second, 'nearby.bin', Buffer.alloc(512 * 1024 + 7, 53));
+                await Promise.all([first, second].map(page => page.getByRole('button', { name: 'Leave direct session' }).click()));
+            }
+            await first.getByRole('button', { name: 'Online room' }).click();
+            await first.getByRole('button', { name: 'Room chat' }).waitFor();
+            assert.deepEqual(errors, []);
+            console.log('PASS: direct automatic pairing by QR and link, exact files, no relay, chat only in online rooms.');
+        }
     } finally {
         await Promise.all(browsers.map(browser => browser.close()));
         await new Promise(resolve => server.httpServer.close(resolve));

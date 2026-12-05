@@ -1,6 +1,7 @@
 import type { RoomType } from "../types";
 
 const ROOM_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+const NEARBY_ROOM_PATTERN = /^nearby-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 
 export interface RoomInvite {
   roomId: string;
@@ -9,6 +10,24 @@ export interface RoomInvite {
 
 export function isValidRoomId(roomId: string): boolean {
   return ROOM_ID_PATTERN.test(roomId);
+}
+
+export function buildNearbyInviteUrl(roomId: string): string | null {
+  if (!NEARBY_ROOM_PATTERN.test(roomId)) return null;
+  const url = new URL(window.location.href);
+  url.search = "";
+  url.hash = "nearby=" + roomId;
+  return url.href;
+}
+
+export function parseNearbyInvite(value: string): string | null {
+  if (value.length > 2048) return null;
+  try {
+    const url = new URL(value, window.location.href);
+    if (url.origin !== window.location.origin || !url.hash.startsWith("#nearby=")) return null;
+    const roomId = url.hash.slice(8);
+    return NEARBY_ROOM_PATTERN.test(roomId) ? roomId : null;
+  } catch { return null; }
 }
 
 export function buildRoomInviteUrl(

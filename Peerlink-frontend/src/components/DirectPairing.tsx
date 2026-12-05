@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from 'react';
 import { Check, Copy, Link2, ScanLine, Share2 } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
 import { MAX_PAIR_LINK, pairLinkType, type PairType } from '../connection/directPairing';
+import { buildNearbyInviteUrl, parseNearbyInvite } from '../utils/roomInvite';
+import type { SignalingStatus } from '../types';
 import { RoomScanDialog } from './RoomScanDialog';
 import './room.css';
 
@@ -10,6 +12,10 @@ type Props = {
     connected: boolean;
     failed: boolean;
     failure: string | null;
+    assistedRoom: string | null;
+    status: SignalingStatus;
+    connectNearby: (room?: string) => void;
+    retrySetup: () => void;
     start: (invitation?: string) => Promise<string>;
     finish: (reply: string) => Promise<void>;
     leave: () => void;
@@ -17,7 +23,7 @@ type Props = {
 
 const REPLY_CHANNEL = 'peerlink-direct-reply';
 
-export function DirectPairing({ active, connected, failed, failure, start, finish, leave }: Props) {
+export function DirectPairing({ active, connected, failed, failure, assistedRoom, status, connectNearby, retrySetup, start, finish, leave }: Props) {
     const [step, setStep] = useState<'choose' | 'invite' | 'reply' | 'waiting'>('choose');
     const [code, setCode] = useState('');
     const [output, setOutput] = useState('');
@@ -47,6 +53,11 @@ export function DirectPairing({ active, connected, failed, failure, start, finis
 
     const run = async (type: PairType, incoming?: string, onReplyAccepted?: () => void) => {
         if (running.current) return;
+        const nearbyRoom = type === 'offer' && incoming && parseNearbyInvite(incoming);
+        if (nearbyRoom) {
+            connectNearby(nearbyRoom);
+            return;
+        }
         running.current = true;
         setBusy(true); setError(''); setCopied(false);
         try {
@@ -105,18 +116,50 @@ export function DirectPairing({ active, connected, failed, failure, start, finis
         } finally { channel.close(); running.current = false; setBusy(false); }
     };
 
+    const nearbyUrl = assistedRoom ? buildNearbyInviteUrl(assistedRoom) : null;
     const copy = async () => {
-        const url = output || incomingLink?.url;
+        const url = nearbyUrl || output || incomingLink?.url;
         if (!url) return;
         try { await navigator.clipboard.writeText(url); setCopied(true); }
         catch { setError('Clipboard access is unavailable. Scan the QR or use Share link.'); }
     };
     const share = async () => {
-        try { await navigator.share({ title: 'PeerLink ' + outputLabel.toLowerCase(), url: output }); }
+        try { await navigator.share({ title: 'PeerLink ' + (nearbyUrl ? 'pairing' : outputLabel.toLowerCase()), url: nearbyUrl || output }); }
         catch (cause) {
             if (!(cause instanceof DOMException && cause.name === 'AbortError')) setError('Sharing is unavailable. Use Copy link.');
         }
     };
+    if (assistedRoom) {
+        const waiting = status === 'waiting';
+        const offline = status === 'offline';
+        const unavailable = status === 'unsupported' || status === 'full' || failed;
+        const title = connected ? 'Devices paired.' : waiting ? 'Scan to pair' : offline ? 'Pairing service unavailable'
+            : unavailable ? 'Unable to pair' : 'Connecting devices…';
+        const detail = connected ? 'Send files in either direction. Save received files before leaving this session.'
+            : waiting ? 'Scan the QR with the other device’s camera or open the link there. PeerLink connects automatically.'
+            : offline ? 'Retry setup or close pairing to pair offline on the same network.'
+            : status === 'full' ? 'Both slots in this pairing are taken. Close pairing and start again.'
+            : status === 'unsupported' ? 'Open PeerLink in a browser with WebRTC support.'
+            : failed ? 'Check that both devices are on the same Wi-Fi or hotspot, then try again.'
+            : 'Keep both devices on the same Wi-Fi or hotspot.';
+        return <section className="connect-card direct-pair" aria-labelledby="direct-title">
+            <div className="connect-card-topline"><span className="connect-card-label"><Link2 size={16} /> Direct pairing</span></div>
+            <div className="connect-card-intro">
+                <h2 id="direct-title" aria-live="polite">{title}</h2>
+                <p>{detail}</p>
+            </div>
+            {waiting && nearbyUrl && <div className="direct-code">
+                <QRCodeSVG value={nearbyUrl} size={264} level="M" marginSize={4} role="img" aria-label="Pairing QR code" />
+                <div className="direct-actions">
+                    <button className="btn btn-secondary" onClick={() => void copy()}>{copied ? <Check size={15} /> : <Copy size={15} />}{copied ? 'Copied' : 'Copy pairing link'}</button>
+                    {typeof navigator.share === 'function' && <button className="btn btn-secondary" onClick={() => void share()}><Share2 size={15} />Share link</button>}
+                </div>
+            </div>}
+            {offline && !connected && <button className="btn btn-secondary" onClick={retrySetup}>Retry setup</button>}
+            {error && <p className="connect-input-error" role="alert">{error}</p>}
+            <button className="connect-leave-button" onClick={leave}>{connected ? 'Leave direct session' : 'Close pairing'}</button>
+        </section>;
+    }
     const scanType = step === 'reply' ? 'answer' : 'offer';
     const title = connected ? 'Devices paired.'
         : failed ? 'Connection ended.'
@@ -148,8 +191,9 @@ export function DirectPairing({ active, connected, failed, failure, start, finis
                 </div>}
             </div>}
             {!incomingLink && step === 'choose' && <div className="direct-actions">
-                <button className="btn btn-primary" disabled={busy} onClick={() => void run('offer')}>Create invitation</button>
+                <button className="btn btn-primary" disabled={busy} onClick={() => connectNearby()}>Show pairing QR</button>
                 <button className="btn btn-secondary" disabled={busy} onClick={() => setStep('invite')}>Use an invitation</button>
+                <button className="connect-leave-button" disabled={busy} onClick={() => void run('offer')}>Pair offline</button>
             </div>}
             {output && <div className="direct-code">
                 <p>{step === 'reply' ? 'Open and accept this invitation on the second device. Then scan its reply or paste the reply link here.'
