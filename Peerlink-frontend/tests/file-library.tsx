@@ -13,7 +13,11 @@ function Harness() {
             <button className="btn btn-secondary" onClick={() => { setFiles([make(0)]); setPeer([{ ...make(0), fileId: "alias-0", remoteFileId: "q-wire-0" }]); }}>One received file</button>
             <button className="btn btn-secondary" onClick={() => { setFiles(Array.from({ length: 120 }, (_, i) => make(i))); setPeer([{ ...make(0), fileId: "alias-0", remoteFileId: "q-wire-0" }, { ...make(200), fileId: "peer-only", remoteFileId: "q-wire-200", name: "not-received-yet.webp", mimeType: "image/webp" }]); }}>Load many files</button>
         </div>
-        <ReceivedFiles files={files} onlineFiles={peer} onPreview={file => setLog(`Preview ${file.fileId}`)} onDownload={async () => { throw new Error("Synthetic download failure"); }} onDelete={file => setFiles(current => current.filter(item => item.fileId !== file.fileId))} onClearRoom={() => setFiles([])} />
+        <ReceivedFiles files={files} onlineFiles={peer} onPreview={file => setLog(`Preview ${file.fileId}`)} onDownload={async () => { throw new Error("Synthetic download failure"); }} onDownloadSelected={async (selection, onFileFinished) => {
+            setLog(`Download ${selection.map(file => file.fileId).join(", ")}`);
+            selection.forEach(onFileFinished);
+            return [];
+        }} onDelete={file => setFiles(current => current.filter(item => item.fileId !== file.fileId))} onClearRoom={() => setFiles([])} />
         <output>{log}</output>
     </main>;
 }

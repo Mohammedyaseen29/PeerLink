@@ -1,6 +1,6 @@
 import { useCallback, useImperativeHandle, useMemo, useState, type Ref } from "react";
 import { Archive, Check, ChevronDown, Download, Eye, File, FileAudio, FileImage, FileText, FileVideo, FolderDown, Inbox, LoaderCircle, Search, Trash2, X } from "lucide-react";
-import type { FileMetadata } from "../ProgressDB";
+import type { DownloadFailure, FileMetadata } from "../ProgressDB";
 import { formatBytes, getFileIconType, isPreviewable } from "../utils/helpers";
 import { filesOnlyOnPeer } from "../utils/receivedFiles";
 import "./transfer-workspace.css";
@@ -10,6 +10,7 @@ interface ReceivedFilesProps {
     files: FileMetadata[];
     onlineFiles: FileMetadata[];
     onDownload: (file: FileMetadata) => Promise<void>;
+    onDownloadSelected: (files: readonly FileMetadata[], onFileFinished: () => void) => Promise<DownloadFailure[]>;
     onPreview: (file: FileMetadata) => void | Promise<void>;
     onDelete: (file: FileMetadata) => void;
     onClearRoom: () => void;
@@ -27,10 +28,15 @@ function matchesKind(file: FileMetadata, kind: FileKind) {
         : kind === "other" ? !["image", "video", "pdf", "text"].includes(type) : type === kind);
 }
 
-export function ReceivedFiles({ files, onlineFiles, onDownload, onPreview, onDelete, onClearRoom, previewFirst = false, ref }: ReceivedFilesProps) {
+const isComplete = (file: FileMetadata) => file.status === "complete" && file.receivedChunks === file.totalChunks;
+
+export function ReceivedFiles({ files, onlineFiles, onDownload, onDownloadSelected, onPreview, onDelete, onClearRoom, previewFirst = false, ref }: ReceivedFilesProps) {
     const [downloading, setDownloading] = useState<Set<string>>(() => new Set());
     const [previewing, setPreviewing] = useState<string | null>(null);
     const [downloadErrors, setDownloadErrors] = useState<Record<string, string>>({});
+    const [selected, setSelected] = useState<Set<string>>(() => new Set());
+    const [batch, setBatch] = useState<{ finished: number; total: number } | null>(null);
+    const [batchError, setBatchError] = useState("");
     const [tab, setTab] = useState<"received" | "peer" | null>(null);
     const [query, setQuery] = useState("");
     const [kind, setKind] = useState<FileKind>("all");
@@ -49,8 +55,54 @@ export function ReceivedFiles({ files, onlineFiles, onDownload, onPreview, onDel
     const visibleEntries = filtered.slice(visiblePage * 50, (visiblePage + 1) * 50);
     const totalSize = entries.reduce((sum, file) => sum + file.size, 0);
     const hasFilters = Boolean(query.trim()) || kind !== "all";
+    const selectable = online ? [] : filtered.filter(isComplete);
+    const selectedFiles = localFiles.filter(file => isComplete(file) && selected.has(file.fileId));
+    const allSelected = selectable.length > 0 && selectable.every(file => selected.has(file.fileId));
+    const someSelected = selectable.some(file => selected.has(file.fileId));
+    const setFilesSelected = (files: readonly FileMetadata[], checked: boolean) => {
+        setBatchError("");
+        setSelected(current => {
+            const next = new Set(current);
+            for (const { fileId } of files) {
+                if (checked) next.add(fileId);
+                else next.delete(fileId);
+            }
+            return next;
+        });
+    };
+    const handleDownloadSelected = async () => {
+        if (batch || downloading.size || !selectedFiles.length) return;
+        setBatch({ finished: 0, total: selectedFiles.length });
+        setBatchError("");
+        setDownloadErrors(current => {
+            const next = { ...current };
+            for (const { fileId } of selectedFiles) delete next[fileId];
+            return next;
+        });
+        try {
+            const failures = await onDownloadSelected(selectedFiles, () => {
+                setBatch(current => current && { ...current, finished: current.finished + 1 });
+            });
+            const failedIds = new Set(failures.map(failure => failure.fileId));
+            setFilesSelected(selectedFiles.filter(file => !failedIds.has(file.fileId)), false);
+            if (failures.length) {
+                setBatchError(`${failures.length} of ${selectedFiles.length} downloads failed. Failed files are still selected.`);
+                setDownloadErrors(current => {
+                    const next = { ...current };
+                    for (const { fileId, message } of failures) next[fileId] = message;
+                    return next;
+                });
+            }
+        } catch (error) {
+            if (!(error instanceof DOMException && error.name === "AbortError")) {
+                setBatchError(error instanceof Error ? error.message : "Could not download the selection. Please try again.");
+            }
+        } finally {
+            setBatch(null);
+        }
+    };
     const handleDownload = async (file: FileMetadata) => {
-        if (downloading.has(file.fileId)) return;
+        if (batch || downloading.has(file.fileId)) return;
         setDownloading(current => new Set(current).add(file.fileId));
         setDownloadErrors(current => { const next = { ...current }; delete next[file.fileId]; return next; });
         try { await onDownload(file); }
@@ -63,7 +115,7 @@ export function ReceivedFiles({ files, onlineFiles, onDownload, onPreview, onDel
     return <section className={`received-files file-library glass-card${previewFirst ? " library-preview-first" : ""}`} aria-label="Received and shared files">
         <div className="library-header">
             <div className="library-heading"><span className="library-symbol" aria-hidden="true"><FolderDown size={20} /></span><div><h3>{online ? "Files on peer" : "Received files"}</h3><p>{entries.length} {entries.length === 1 ? "file" : "files"}{entries.length > 0 && <> <span>·</span> {formatBytes(totalSize)}</>}</p></div></div>
-            {!online && files.length > 0 && <button type="button" className="library-clear" onClick={onClearRoom} aria-label="Clear stored files for this room" title="Clear saved copies in this room"><Trash2 size={15} /><span>Clear saved</span></button>}
+            {!online && files.length > 0 && <button type="button" className="library-clear" disabled={!!batch} onClick={onClearRoom} aria-label="Clear stored files for this room" title="Clear saved copies in this room"><Trash2 size={15} /><span>Clear saved</span></button>}
         </div>
         {peerFiles.length > 0 && <div className="library-tabs" role="group" aria-label="File location">
             <button type="button" aria-pressed={!online} onClick={() => selectTab("received")}>Received <span>{files.length}</span></button>
@@ -73,6 +125,22 @@ export function ReceivedFiles({ files, onlineFiles, onDownload, onPreview, onDel
         {(entries.length > 5 || hasFilters) && <div className="library-toolbar">
             <label className="library-search"><Search size={16} aria-hidden="true" /><input type="search" aria-label="Search files" placeholder="Find a file…" value={query} onChange={event => { setQuery(event.target.value); setPage(0); }} /></label>
             <label className="library-type"><select aria-label="Filter file type" value={kind} onChange={event => { setKind(event.target.value as FileKind); setPage(0); }}><option value="all">All types</option><option value="image">Images</option><option value="video">Videos</option><option value="document">Documents</option><option value="other">Other</option></select><ChevronDown size={14} aria-hidden="true" /></label>
+        </div>}
+        {!online && (selectable.length > 0 || selectedFiles.length > 0 || batchError) && <div className="library-selection">
+            <label className="library-select-all">
+                <input type="checkbox" checked={allSelected} disabled={!!batch || !selectable.length}
+                    ref={input => { if (input) input.indeterminate = someSelected && !allSelected; }}
+                    onChange={event => setFilesSelected(selectable, event.target.checked)} />
+                {hasFilters ? "Select all matching" : "Select all"}
+            </label>
+            {selectedFiles.length > 0 && <button type="button" className="library-deselect" disabled={!!batch} onClick={() => setFilesSelected(selectedFiles, false)}>Clear selection</button>}
+            <button type="button" className="library-action library-download library-batch-download" disabled={!!batch || !!downloading.size || !selectedFiles.length}
+                onClick={() => void handleDownloadSelected()}>
+                {batch ? <LoaderCircle size={17} className="download-spinner" /> : <Download size={17} />}
+                {batch ? "Downloading…" : `Download selected${selectedFiles.length ? ` (${selectedFiles.length})` : ""}`}
+            </button>
+            {batch && <p className="library-batch-status" role="status">{batch.finished} of {batch.total} files processed</p>}
+            {batchError && <p className="library-batch-status download-error" role="alert">{batchError}</p>}
         </div>}
         <section className={online ? "online-peer-files" : "local-received-files"} aria-label={online ? "Files available from your peer" : "Received files saved on this device"}>
             {filtered.length === 0 ? <div className="library-empty">
@@ -85,8 +153,8 @@ export function ReceivedFiles({ files, onlineFiles, onDownload, onPreview, onDel
                     const type = getFileIconType(file.mimeType) as keyof typeof fileIcons;
                     const Icon = fileIcons[type] || File;
                     const isDownloading = downloading.has(file.fileId);
-                    const complete = file.status === "complete" && file.receivedChunks === file.totalChunks;
-                    const downloadAction = !online && <button type="button" className="library-action library-download" disabled={isDownloading || !complete} onClick={() => void handleDownload(file)} aria-label={isDownloading ? `Downloading ${file.name}` : `Download ${file.name}`} title="Download">{isDownloading ? <LoaderCircle size={17} className="download-spinner" /> : <Download size={17} />}<span className="library-download-label">{isDownloading ? "Saving…" : "Download"}</span></button>;
+                    const complete = isComplete(file);
+                    const downloadAction = !online && <button type="button" className="library-action library-download" disabled={!!batch || isDownloading || !complete} onClick={() => void handleDownload(file)} aria-label={isDownloading ? `Downloading ${file.name}` : `Download ${file.name}`} title="Download">{isDownloading ? <LoaderCircle size={17} className="download-spinner" /> : <Download size={17} />}<span className="library-download-label">{isDownloading ? "Saving…" : "Download"}</span></button>;
                     const previewAction = isPreviewable(file.mimeType) && <button type="button" className="library-action library-preview" disabled={previewing === file.fileId || (!online && !complete)} onClick={async () => {
                         setPreviewing(file.fileId);
                         try { await onPreview(file); }
@@ -94,6 +162,10 @@ export function ReceivedFiles({ files, onlineFiles, onDownload, onPreview, onDel
                         finally { setPreviewing(null); }
                     }} aria-label={`Preview ${file.name}`} title={previewFirst ? "Open file" : "Preview"}>{previewing === file.fileId ? <LoaderCircle size={17} className="download-spinner" /> : <Eye size={17} />}<span className="library-preview-label">{previewFirst ? "Open" : "Preview"}</span></button>;
                     return <article key={`${online ? "peer" : "local"}:${file.fileId}`} className="file-item" aria-busy={isDownloading || previewing === file.fileId}>
+                        {!online && <label className="library-file-select">
+                            <input type="checkbox" aria-label={`Select ${file.name}`} checked={complete && selected.has(file.fileId)} disabled={!complete || !!batch}
+                                onChange={event => setFilesSelected([file], event.target.checked)} />
+                        </label>}
                         <div className={`file-icon library-icon-${type}`} aria-hidden="true"><Icon size={21} /></div>
                         <div className="file-info">
                             <span className="file-name" title={file.name}>{file.name}</span>
@@ -103,7 +175,7 @@ export function ReceivedFiles({ files, onlineFiles, onDownload, onPreview, onDel
                         </div>
                         <div className="file-actions">
                             {previewFirst ? <>{previewAction}{downloadAction}</> : <>{downloadAction}{previewAction}</>}
-                            {!online && <button type="button" className="library-action library-delete" onClick={() => onDelete(file)} aria-label={`Delete ${file.name}`} title="Delete saved copy"><Trash2 size={16} /></button>}
+                            {!online && <button type="button" className="library-action library-delete" disabled={!!batch} onClick={() => onDelete(file)} aria-label={`Delete ${file.name}`} title="Delete saved copy"><Trash2 size={16} /></button>}
                         </div>
                         {downloadErrors[file.fileId] && <p className="download-error" role="alert">{downloadErrors[file.fileId]}</p>}
                     </article>;

@@ -1,7 +1,7 @@
 import { StrictMode, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { useP2P } from '../src/hooks/useP2P';
-import { openDB, deleteFile, getChunkIndices, getFilesInRoom, getStoredFiles, clearRoom, releasePreviewUrl, type FileMetadata } from '../src/ProgressDB';
+import { openDB, deleteFile, getChunkIndices, getFilesInRoom, getStoredFiles, clearRoom, releasePreviewUrl, downloadSelectedFiles, type FileMetadata } from '../src/ProgressDB';
 
 type Peer = ReturnType<typeof useP2P>;
 const peers: Peer[] = [];
@@ -204,7 +204,7 @@ async function runTwoMemberCapacityTest(room: string, append: (line: string) => 
     const firstId = peers[0].selfPeerId, secondId = peers[1].selfPeerId;
     const pairIds = [firstId, secondId].sort();
     const pairForEndpoint = (low: boolean) => {
-        const offer = [...signaledOffers].reverse().find(item => item.sdp && item.peerId === pairIds[0] && item.targetPeerId === pairIds[1]);
+        const offer = [...signaledOffers].reverse().find(item => iceUfrag(item.sdp) && item.peerId === pairIds[0] && item.targetPeerId === pairIds[1]);
         const ufrag = iceUfrag(offer?.sdp);
         if (!ufrag) return undefined;
         const sender = rtcPeers.find(pc => iceUfrag(pc.localDescription?.sdp) === ufrag);
@@ -251,6 +251,23 @@ async function runTwoMemberCapacityTest(room: string, append: (line: string) => 
     await until(() => peers[1].receivedFiles.some(meta => meta.name === 'two-member-after-recovery.bin'), 'pair transfer after recovery', 45_000);
     await verify(peers[1].receivedFiles.find(meta => meta.name === 'two-member-after-recovery.bin')!, 31);
     append('PASS: each RTC endpoint recovered without losing 2/2 membership; stale signaling was ignored and bytes/storage verified');
+
+    const interruptedPeer = peers[0].selfPeerId === pairIds[0] ? peers[0] : peers[1];
+    const interruptedRtc = pairForEndpoint(true);
+    if (!interruptedRtc) throw new Error('Could not locate the live transport before signaling interruption');
+    lowSocket.close(1000, 'Regression: signaling lost after a transfer');
+    await until(() => peers.some(peer => peer.selfPeerId === interruptedPeer.selfPeerId && peer.signalingStatus === 'offline'),
+        'signaling loss after completing a transfer');
+    interruptedRtc.close();
+    await until(() => signalingSockets.some(entry => entry.socket !== lowSocket &&
+        entry.peerId === interruptedPeer.selfPeerId && entry.socket.readyState === WebSocket.OPEN) &&
+        pairForEndpoint(true) !== interruptedRtc &&
+        peers.slice(0, 2).every(peer => peer.connected && peer.members[0]?.status === 'connected'),
+        'both peers recovered after signaling and RTC interruption', 45_000);
+    await peers[0].addFilesToQueue([source(9002, 'two-member-after-signaling-resume.bin', 43)]);
+    await until(() => peers[1].receivedFiles.some(meta => meta.name === 'two-member-after-signaling-resume.bin'), 'transfer after signaling resumed');
+    await verify(peers[1].receivedFiles.find(meta => meta.name === 'two-member-after-signaling-resume.bin')!, 43);
+    append('PASS: after a completed transfer, a lost signaling socket and RTC connection recovered and the next file matched');
 
     peers[1].leaveRoom();
     await until(() => !peers[1].inRoom && peers[0].members.length === 0, 'manual leave updates the remaining member roster');
@@ -336,6 +353,66 @@ function Tests() {
                     throw new Error('Stored download content mismatch');
                 }
                 append('PASS: stored download stream matches the original bytes');
+                const originalAnchorClick = HTMLAnchorElement.prototype.click;
+                let fallbackUrl = '';
+                let writeAborted = false;
+                HTMLAnchorElement.prototype.click = function () { fallbackUrl = this.href; };
+                Object.defineProperty(window, 'showSaveFilePicker', {
+                    configurable: true,
+                    value: async () => ({ createWritable: async () => ({
+                        write: async () => undefined,
+                        close: async () => { throw new DOMException('The destination changed since it was read from disk.', 'InvalidStateError'); },
+                        abort: async () => { writeAborted = true; },
+                    }) }),
+                });
+                try {
+                    await peers[1].downloadFile(saved);
+                    const fallbackBytes = new Uint8Array(await (await fetch(fallbackUrl)).arrayBuffer());
+                    if (!writeAborted || fallbackBytes.length !== saved.size ||
+                        fallbackBytes.some((byte, index) => byte !== pattern[index % pattern.length])) {
+                        throw new Error('Browser fallback after a stale save destination lost bytes');
+                    }
+                } finally {
+                    HTMLAnchorElement.prototype.click = originalAnchorClick;
+                    if (originalPicker) Object.defineProperty(window, 'showSaveFilePicker', originalPicker);
+                    else Reflect.deleteProperty(window, 'showSaveFilePicker');
+                    if (fallbackUrl) URL.revokeObjectURL(fallbackUrl);
+                }
+                append('PASS: a stale save destination falls back to an exact browser download');
+                const directoryPicker = Object.getOwnPropertyDescriptor(window, 'showDirectoryPicker');
+                const folderFiles = new Map<string, number>([[saved.name, 23]]);
+                let pickerCalls = 0;
+                let batchCompleted = 0;
+                Object.defineProperty(window, 'showDirectoryPicker', {
+                    configurable: true,
+                    value: async () => {
+                        pickerCalls++;
+                        return { getFileHandle: async (name: string, options?: { create: boolean }) => {
+                            if (!options?.create && !folderFiles.has(name)) throw new DOMException('Missing file', 'NotFoundError');
+                            return { createWritable: async () => {
+                                let bytes = 0;
+                                return {
+                                    write: async (data: ArrayBuffer) => { bytes += data.byteLength; },
+                                    close: async () => { folderFiles.set(name, bytes); },
+                                    abort: async () => undefined,
+                                };
+                            } };
+                        } };
+                    },
+                });
+                try {
+                    const missing = { ...saved, fileId: 'nonexistent-batch-fixture' };
+                    const failures = await downloadSelectedFiles([missing, saved], () => { batchCompleted++; });
+                    if (pickerCalls !== 1 || batchCompleted !== 2 || folderFiles.size !== 2 ||
+                        folderFiles.get(saved.name) !== 23 || folderFiles.get('saved-room (1).bin') !== saved.size ||
+                        failures.length !== 1 || failures[0].fileId !== missing.fileId) {
+                        throw new Error('A failed batch entry blocked the remaining file or the batch overwrote an existing file');
+                    }
+                } finally {
+                    if (directoryPicker) Object.defineProperty(window, 'showDirectoryPicker', directoryPicker);
+                    else Reflect.deleteProperty(window, 'showDirectoryPicker');
+                }
+                append('PASS: the selected batch uses one picker, preserves existing files, and reports individual failures');
                 await deleteFile(saved.fileId);
                 if ((await getFilesInRoom(room)).some(file => file.fileId === saved.fileId) ||
                     (await getChunkIndices(saved.fileId)).length) throw new Error('Deleted file or chunks remained in room');

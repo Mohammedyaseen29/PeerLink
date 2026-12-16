@@ -7,7 +7,7 @@ import vm from 'node:vm';
 
 const source = await readFile(new URL('../src/index.ts', import.meta.url), 'utf8');
 const executable = stripTypeScriptTypes(source.replace(/^import .*;\r?\n/gm, '')
-  .replace('export class SignalingRoom', 'class SignalingRoom')
+  .replace(/^export (?=class |function )/gm, '')
   .replace('export default app;', 'globalThis.SignalingRoom = SignalingRoom;'));
 const sandbox = {
   DurableObject: class { constructor(ctx) { this.ctx = ctx; } },
@@ -67,9 +67,11 @@ test('transient close retains the roster until the same session resumes', async 
   assert.deepEqual(b.messages.map(m => m.type), ['peer_disconnected']);
   await f.send(b, { type: 'sync' });
   assert.equal(b.messages.at(-1).peers[0].peerId, peerId);
+  assert.equal(b.messages.at(-1).peers[0].signalingOnline, false);
   const resumed = f.add(); await join(f, resumed, tokenA);
   assert.equal(resumed.messages[0].type, 'joined');
   assert.equal(resumed.messages[0].peerId, peerId);
+  assert.equal(b.messages.at(-1).peer.signalingOnline, true);
   assert.equal(b.messages.some(message => message.type === 'peer_left'), false);
 });
 

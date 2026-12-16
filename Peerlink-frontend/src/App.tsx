@@ -13,7 +13,7 @@ import {
   ChatPanel,
   SettingsModal,
 } from "./components";
-import { clearRoom as clearStoredRoom, deleteFile as deleteStoredFile, releasePreviewUrl, type FileMetadata } from "./ProgressDB";
+import { clearRoom as clearStoredRoom, deleteFile as deleteStoredFile, downloadSelectedFiles, releasePreviewUrl, type FileMetadata } from "./ProgressDB";
 import { getFileMimeType } from "./utils/helpers";
 import type { QueuedFile, RoomType, SignalingStatus } from "./types";
 import { registerPeerLinkServiceWorker } from "./serviceWorker";
@@ -396,7 +396,7 @@ function App() {
           </div>
           {savedRooms.error && <div className="recent-room-message" role="alert"><p>{savedRooms.error}</p><button type="button" onClick={() => void savedRooms.refresh()}>Try again</button></div>}
           <div className="saved-room-layout">
-            <ReceivedFiles key={savedRoomId} previewFirst files={visibleReceivedFiles} onlineFiles={NO_FILES} onDownload={downloadFile} onPreview={handlePreview} onDelete={handleDeleteSavedFile} onClearRoom={handleClearSavedRoom} />
+            <ReceivedFiles key={savedRoomId} previewFirst files={visibleReceivedFiles} onlineFiles={NO_FILES} onDownload={downloadFile} onDownloadSelected={downloadSelectedFiles} onPreview={handlePreview} onDelete={handleDeleteSavedFile} onClearRoom={handleClearSavedRoom} />
             <aside className="saved-room-note"><ShieldCheck size={24} /><strong>Already here. Just open it.</strong><p>These are your received copies, kept in this browser on this device.</p><p>Join the room when you want to send or receive more. Clearing this site’s browser data removes its saved files.</p></aside>
           </div>
         </section> : <>
@@ -464,7 +464,7 @@ function App() {
             </div>
             <div className="incoming-column" id="room-received-files" role="region" aria-label="Incoming and received files" ref={receiveArea} tabIndex={-1}>
               {showTransferControls && currentReceivings.length > 0 && <ReceiveProgress receivings={currentReceivings} />}
-              <ReceivedFiles ref={receiveLibrary} files={receivedFiles} onlineFiles={onlineFiles} onDownload={downloadFile} onPreview={handlePreview} onDelete={deleteReceivedFile} onClearRoom={clearRoom} />
+              <ReceivedFiles key={roomId} ref={receiveLibrary} files={receivedFiles} onlineFiles={onlineFiles} onDownload={downloadFile} onDownloadSelected={downloadSelectedFiles} onPreview={handlePreview} onDelete={deleteReceivedFile} onClearRoom={clearRoom} />
             </div>
           </div>
         </section>}

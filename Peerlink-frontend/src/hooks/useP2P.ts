@@ -51,18 +51,21 @@ class RoomSignalingSocket {
     private watchdog: number | undefined;
     private stopped = false;
     private joined = false;
+    private socketJoined = false;
     private attempts = 0;
     private lastMessage = Date.now();
     private url: string;
     private recovering: () => void;
     constructor(url: string, recovering: () => void) { this.url = url; this.recovering = recovering; this.connect(); }
     get readyState() { return this.socket?.readyState ?? (this.stopped ? WebSocket.CLOSED : WebSocket.CONNECTING); }
+    get readyForRoomSignals() { return this.socketJoined && this.readyState === WebSocket.OPEN; }
     send(message: string) {
         if (this.socket?.readyState !== WebSocket.OPEN) throw new Error('The signaling connection is closed.');
         this.socket.send(message);
     }
     private detach() {
         const socket = this.socket; this.socket = null;
+        this.socketJoined = false;
         if (!socket) return;
         socket.onopen = null; socket.onclose = null; socket.onerror = null; socket.onmessage = null;
         try { socket.close(); } catch { /* Already closed. */ }
@@ -81,7 +84,7 @@ class RoomSignalingSocket {
             this.lastMessage = Date.now();
             try {
                 if (JSON.parse(event.data).type === 'joined') {
-                    this.joined = true; this.attempts = 0; this.clearTimer();
+                    this.joined = true; this.socketJoined = true; this.attempts = 0; this.clearTimer();
                     if (this.watchdog === undefined) this.watchdog = window.setInterval(() => {
                         if (this.socket?.readyState === WebSocket.OPEN && Date.now() - this.lastMessage > 75_000) this.retry();
                     }, 25_000);
@@ -950,7 +953,8 @@ export function useP2P() {
         }
     }
     const createPeerSession = (member: Pick<PeerMember, 'peerId' | 'username' | 'avatar' | 'supportsReconnect'>,
-        linkId?: string, onTransportLost?: (session: PeerSession, reason: string) => void, onTransportConnected?: (session: PeerSession) => void) => {
+        linkId?: string, onTransportLost?: (session: PeerSession, reason: string) => void, onTransportConnected?: (session: PeerSession) => void,
+        watchInitialNegotiation = true) => {
         if (sessions.current.has(member.peerId)) return sessions.current.get(member.peerId)!;
         const session: PeerSession = { ...member, supportsReconnect: member.supportsReconnect === true, linkId,
             generation: crypto.randomUUID(), pc: null, engine: null, control: null, data: null, preview: null,
@@ -1033,7 +1037,7 @@ export function useP2P() {
             if (retry) onTransportLost?.(session, reason);
         };
         session.dispose = (retry = true, reason = 'transport_closed') => closeSession(retry, reason);
-        if (!linkId && !directPair.current) {
+        if (!linkId && !directPair.current && watchInitialNegotiation) {
             session.initialNegotiationTimer = window.setTimeout(() => {
                 session.initialNegotiationTimer = undefined;
                 if (sessions.current.get(session.peerId) !== session || session.status === 'connected' ||
@@ -1042,9 +1046,6 @@ export function useP2P() {
                     connectionState: peer.connectionState, iceConnectionState: peer.iceConnectionState,
                     signalingState: peer.signalingState,
                 });
-                showToast(session.supportsReconnect
-                    ? `Signaling with ${session.username} timed out. Retrying the negotiation.`
-                    : `Signaling with ${session.username} timed out. Retry the room connection.`, 'info');
                 closeSession(true, 'initial_channel_timeout');
             }, NEGOTIATION_TIMEOUT_MS);
         }
@@ -1215,7 +1216,7 @@ export function useP2P() {
         const sessionRoom = currentRoom.current;
         const sessionGeneration = session.generation;
         peer.onicecandidate = ({ candidate }) => {
-            if (!sessionSocket || sessionSocket !== ws.current || sessionSocket.readyState !== WebSocket.OPEN ||
+            if (!sessionSocket || sessionSocket !== ws.current || !sessionSocket.readyForRoomSignals ||
                 sessions.current.get(session.peerId) !== session || session.pc !== peer || session.generation !== sessionGeneration ||
                 currentRoom.current !== sessionRoom) return;
             if (candidate) {
@@ -1267,6 +1268,7 @@ export function useP2P() {
         let joinedProfileUpdated = false;
         let signaling = Promise.resolve();
         const offering = new Set<string>();
+        const offlinePeers = new Set<string>();
         const roomPeers = roomMembers.current;
         roomPeers.clear();
         const recovery = new Map<string, { attempts: number; inFlight: boolean; requested: boolean; timer?: number; timeout?: number }>();
@@ -1278,6 +1280,7 @@ export function useP2P() {
             recovery.delete(peerId);
         };
         const refreshRoomSignalingStatus = () => {
+            if (!socket.readyForRoomSignals) { setSignalingStatus('offline'); return; }
             if (!roomPeers.size) {
                 setSignalingStatus('waiting');
                 return;
@@ -1286,8 +1289,8 @@ export function useP2P() {
                 setSignalingStatus('negotiating');
                 return;
             }
-            const negotiating = [...sessions.current.values()].some(session => session.status === 'connecting') ||
-                [...recovery].some(([peerId, state]) => roomPeers.has(peerId) && state.inFlight);
+            const negotiating = [...sessions.current.values()].some(session => session.status === 'connecting' && !offlinePeers.has(session.peerId)) ||
+                [...recovery].some(([peerId, state]) => roomPeers.has(peerId) && !offlinePeers.has(peerId) && (state.inFlight || state.requested));
             setSignalingStatus(negotiating ? 'negotiating' : 'unreachable');
         };
         const onTransportConnected = (session: PeerSession) => clearRecovery(session.peerId);
@@ -1362,7 +1365,7 @@ export function useP2P() {
             });
         };
         const requestRoomSync = () => {
-            if (!joinedRoom || socket !== ws.current || socket.readyState !== WebSocket.OPEN) return;
+            if (!joinedRoom || socket !== ws.current || !socket.readyForRoomSignals) return;
             try { send({ type: 'heartbeat', roomId: room }); send({ type: 'sync', roomId: room }); }
             catch { /* The WebSocket close event owns room membership cleanup. */ }
         };
@@ -1372,7 +1375,7 @@ export function useP2P() {
             for (const member of roomPeers.values()) {
                 const session = sessions.current.get(member.peerId);
                 const state = recovery.get(member.peerId);
-                if ((!session || session.status === 'disconnected') && !state?.inFlight) retryPeerRef.current(member.peerId);
+                if ((!session || session.status === 'disconnected') && !state) retryPeerRef.current(member.peerId);
             }
         };
         const onVisibilityChange = () => { if (document.visibilityState === 'visible') onWindowFocus(); };
@@ -1387,39 +1390,56 @@ export function useP2P() {
             document.addEventListener('resume', onWindowFocus);
             document.addEventListener('visibilitychange', onVisibilityChange);
         };
-        let startReconnect = (_peerId: string) => undefined;
+        const canSignalPeer = (peerId: string) =>
+            socket === ws.current && socket.readyForRoomSignals && !offlinePeers.has(peerId);
+        const recoverTransport = (peerId: string, manual = false) => {
+            if (!live.current || !roomPeers.get(peerId)?.supportsReconnect || !canSignalPeer(peerId)) return;
+            if (manual) clearRecovery(peerId);
+            const state = recovery.get(peerId) || { attempts: 0, inFlight: false, requested: false };
+            recovery.set(peerId, state);
+            if (selfPeerIdRef.current.localeCompare(peerId) < 0) {
+                startReconnect(peerId);
+                refreshRoomSignalingStatus();
+                return;
+            }
+            if (state.requested || state.inFlight) return;
+            state.requested = true;
+            try {
+                send({ type: 'reconnect_request', roomId: room, targetPeerId: peerId, ...(manual ? { payload: { manual: true } } : {}) });
+                state.timeout = window.setTimeout(() => {
+                    state.timeout = undefined;
+                    state.requested = false;
+                    refreshRoomSignalingStatus();
+                }, NEGOTIATION_TIMEOUT_MS);
+            } catch { state.requested = false; }
+            refreshRoomSignalingStatus();
+        };
         const onTransportLost = (session: PeerSession) => {
             offering.delete(session.peerId);
-            if (!live.current || !session.supportsReconnect || socket !== ws.current || socket.readyState !== WebSocket.OPEN) return;
-            const state = recovery.get(session.peerId) || { attempts: 0, inFlight: false, requested: false };
-            recovery.set(session.peerId, state);
-            if (state.timer !== undefined) window.clearTimeout(state.timer);
-            state.timer = undefined;
-            if (state.timeout !== undefined) window.clearTimeout(state.timeout);
-            state.timeout = undefined;
-            state.inFlight = false;
-            if (selfPeerIdRef.current.localeCompare(session.peerId) < 0) startReconnect(session.peerId);
-            else if (!state.requested) {
-                state.requested = true;
-                setSignalingStatus('negotiating');
-                try { send({ type: 'reconnect_request', roomId: room, targetPeerId: session.peerId }); }
-                catch { state.requested = false; refreshRoomSignalingStatus(); }
+            const state = recovery.get(session.peerId);
+            if (state) {
+                if (state.timer !== undefined) window.clearTimeout(state.timer);
+                if (state.timeout !== undefined) window.clearTimeout(state.timeout);
+                state.timer = undefined; state.timeout = undefined;
+                state.inFlight = false; state.requested = false;
             }
+            recoverTransport(session.peerId);
+            if (socket === ws.current && !socket.readyForRoomSignals) refreshRoomSignalingStatus();
         };
         const beginOffer = async (session: PeerSession) => {
             const peer = session.pc;
             if (!peer || sessions.current.get(session.peerId) !== session || offering.has(session.peerId) || selfPeerIdRef.current.localeCompare(session.peerId) >= 0) return;
             offering.add(session.peerId);
             const offer = await peer.createOffer();
-            if (sessions.current.get(session.peerId) !== session) return;
+            if (sessions.current.get(session.peerId) !== session || !canSignalPeer(session.peerId)) return;
             await peer.setLocalDescription(offer);
-            if (sessions.current.get(session.peerId) !== session) return;
+            if (sessions.current.get(session.peerId) !== session || !canSignalPeer(session.peerId)) return;
             send({ type: 'offer', roomId: room, targetPeerId: session.peerId,
                 ...(session.linkId ? { linkId: session.linkId } : {}), payload: peer.localDescription });
         };
-        startReconnect = (peerId: string) => {
+        function startReconnect(peerId: string) {
             const member = roomPeers.get(peerId);
-            if (!member?.supportsReconnect || selfPeerIdRef.current.localeCompare(peerId) >= 0 || socket !== ws.current || socket.readyState !== WebSocket.OPEN) return;
+            if (!member?.supportsReconnect || selfPeerIdRef.current.localeCompare(peerId) >= 0 || !canSignalPeer(peerId)) return;
             const state = recovery.get(peerId) || { attempts: 0, inFlight: false, requested: false };
             recovery.set(peerId, state);
             if (state.inFlight || state.attempts >= RECONNECT_DELAYS_MS.length) return;
@@ -1428,7 +1448,7 @@ export function useP2P() {
             setSignalingStatus('negotiating');
             state.timer = window.setTimeout(() => {
                 state.timer = undefined;
-                if (socket !== ws.current || socket.readyState !== WebSocket.OPEN || !roomPeers.has(peerId)) { state.inFlight = false; return; }
+                if (!canSignalPeer(peerId) || !roomPeers.has(peerId)) { state.inFlight = false; return; }
                 const previous = sessions.current.get(peerId);
                 previous?.dispose?.(false);
                 offering.delete(peerId);
@@ -1452,21 +1472,8 @@ export function useP2P() {
                     session.dispose?.(true);
                 }
             }, delay);
-        };
-        retryPeerRef.current = (peerId: string) => {
-            const member = roomPeers.get(peerId);
-            if (!member?.supportsReconnect || socket !== ws.current || socket.readyState !== WebSocket.OPEN) return;
-            clearRecovery(peerId);
-            const state = { attempts: 0, inFlight: false, requested: false };
-            recovery.set(peerId, state);
-            if (selfPeerIdRef.current.localeCompare(peerId) < 0) startReconnect(peerId);
-            else {
-                state.requested = true;
-                setSignalingStatus('negotiating');
-                try { send({ type: 'reconnect_request', roomId: room, targetPeerId: peerId, payload: { manual: true } }); }
-                catch { state.requested = false; refreshRoomSignalingStatus(); }
-            }
-        };
+        }
+        retryPeerRef.current = peerId => recoverTransport(peerId, true);
         const markRecipientUnavailable = (peerId: string) => changeQueue(items => items.map(item => {
             const recipients = item.recipients.map(recipient => recipient.peerId === peerId && ['pending', 'sending', 'paused'].includes(recipient.status)
                 ? { ...recipient, status: 'failed' as const } : recipient);
@@ -1475,7 +1482,7 @@ export function useP2P() {
             return { ...item, recipients, status };
         }));
         const ensureSignaledSession = (peer: { peerId: string; username?: string; avatar?: string; supportsReconnect?: boolean }) => {
-            if (typeof peer.peerId !== 'string' || !peer.peerId) return null;
+            if (!peer.peerId || !canSignalPeer(peer.peerId) || recovery.has(peer.peerId)) return null;
             const existing = sessions.current.get(peer.peerId);
             if (existing) {
                 applyPeerProfile(peer.peerId, peer.username, peer.avatar);
@@ -1488,7 +1495,8 @@ export function useP2P() {
                 supportsReconnect: peer.supportsReconnect === true, connectionType: known?.connectionType ?? 'disconnected',
                 status: known?.status ?? 'connecting' };
             roomPeers.set(peer.peerId, details);
-            const session = createPeerSession(details, undefined, onTransportLost, onTransportConnected);
+            const watchInitial = !details.supportsReconnect || selfPeerIdRef.current.localeCompare(peer.peerId) < 0;
+            const session = createPeerSession(details, undefined, onTransportLost, onTransportConnected, watchInitial);
             void beginOffer(session).catch(error => {
                 if (socket !== ws.current || sessions.current.get(session.peerId) !== session) return;
                 offering.delete(session.peerId);
@@ -1497,11 +1505,21 @@ export function useP2P() {
             });
             return session;
         };
-        const reconcileRoomPeers = (rawPeers: unknown[], authoritative: boolean) => {
-            const peers = rawPeers.filter((value): value is { peerId: string; username?: string; avatar?: string; supportsReconnect?: boolean } =>
+        const markPeerSignalingOffline = (peerId: string) => {
+            offlinePeers.add(peerId);
+            clearRecovery(peerId);
+            const session = sessions.current.get(peerId);
+            if (session && session.status !== 'connected') {
+                session.dispose?.(false);
+                offering.delete(peerId);
+            }
+        };
+        const reconcileRoomPeers = (rawPeers: unknown[], authoritative: boolean, resumed = false) => {
+            const peers = rawPeers.filter((value): value is { peerId: string; username?: string; avatar?: string; supportsReconnect?: boolean; signalingOnline?: boolean } =>
                 !!value && typeof value === 'object' && typeof (value as { peerId?: unknown }).peerId === 'string')
                 .map(peer => ({ peerId: peer.peerId, username: validUsername(peer.username) || 'Peer',
-                    avatar: typeof peer.avatar === 'string' ? peer.avatar : undefined, supportsReconnect: peer.supportsReconnect === true }));
+                    avatar: typeof peer.avatar === 'string' ? peer.avatar : undefined, supportsReconnect: peer.supportsReconnect === true,
+                    signalingOnline: peer.signalingOnline }));
             const known = new Set(roomPeers.keys());
             if (authoritative) {
                 const present = new Set(peers.map(peer => peer.peerId));
@@ -1511,27 +1529,41 @@ export function useP2P() {
                     // direct connection while that peer restores signaling.
                     const session = sessions.current.get(peerId);
                     const member = roomPeers.get(peerId);
-                    if (session?.status === 'connected' && member) { peers.push({ ...member, avatar: member.avatar, supportsReconnect: member.supportsReconnect === true }); continue; }
+                    if (session?.status === 'connected' && member) { peers.push({ ...member, avatar: member.avatar, supportsReconnect: member.supportsReconnect === true, signalingOnline: undefined }); continue; }
                     sessions.current.get(peerId)?.dispose?.(false);
                     markRecipientUnavailable(peerId);
-                    clearRecovery(peerId); offering.delete(peerId); roomPeers.delete(peerId);
+                    clearRecovery(peerId); offering.delete(peerId); roomPeers.delete(peerId); offlinePeers.delete(peerId);
                     setSelectedPeerIds(current => current.filter(id => id !== peerId));
                 }
             }
+            const returningPeers = new Set<string>();
             for (const peer of peers) {
+                if (peer.signalingOnline === false) markPeerSignalingOffline(peer.peerId);
+                else if (peer.signalingOnline === true && offlinePeers.delete(peer.peerId)) returningPeers.add(peer.peerId);
                 if (roomPeers.has(peer.peerId)) applyPeerProfile(peer.peerId, peer.username, peer.avatar);
                 const session = sessions.current.get(peer.peerId);
                 const previous = roomPeers.get(peer.peerId);
-                roomPeers.set(peer.peerId, { ...peer, status: session?.status ?? previous?.status ?? 'connecting',
+                const status = offlinePeers.has(peer.peerId) ? 'disconnected' : previous?.status ?? 'connecting';
+                roomPeers.set(peer.peerId, { ...peer, status: session?.status ?? status,
                     connectionType: session?.connectionType ?? previous?.connectionType ?? 'disconnected' });
             }
             setMembers(current => peers.map(peer => {
                 const session = sessions.current.get(peer.peerId);
                 const previous = current.find(item => item.peerId === peer.peerId);
-                return { ...peer, status: session?.status ?? previous?.status ?? 'connecting',
+                const status = offlinePeers.has(peer.peerId) ? 'disconnected' : previous?.status ?? 'connecting';
+                return { ...peer, status: session?.status ?? status,
                     connectionType: session?.connectionType ?? previous?.connectionType ?? 'disconnected' };
             }));
-            for (const peer of peers) if (!sessions.current.has(peer.peerId)) ensureSignaledSession(peer);
+            for (const peer of peers) {
+                if (offlinePeers.has(peer.peerId)) continue;
+                const session = sessions.current.get(peer.peerId);
+                if ((resumed || returningPeers.has(peer.peerId)) && peer.supportsReconnect && session?.status !== 'connected') {
+                    session?.dispose?.(false);
+                    offering.delete(peer.peerId);
+                    clearRecovery(peer.peerId);
+                    recoverTransport(peer.peerId);
+                } else if (!session) ensureSignaledSession(peer);
+            }
             refreshRoomSignalingStatus();
         };
         socket.onopen = () => {
@@ -1642,17 +1674,20 @@ export function useP2P() {
                         await restoreSavedRoomFiles();
                         if (!live.current || socket !== ws.current || currentRoom.current !== room) return;
                     }
-                    reconcileRoomPeers(msg.peers, true);
+                    reconcileRoomPeers(msg.peers, true, !firstJoin);
                     const peerIds = msg.peers.map((peer: { peerId?: unknown }) => typeof peer?.peerId === 'string' ? peer.peerId : '').filter(Boolean);
                     setSelectedPeerIds(peerIds);
                     setHasPeer(peerIds.length > 0); refreshRoomSignalingStatus();
                     startMonitoring();
-                    if (!firstJoin) for (const session of sessions.current.values()) {
-                        if (session.status !== 'connected') onTransportLost(session);
+                    return;
+                }
+                if (msg.type === 'peer_disconnected') {
+                    if (typeof msg.peerId === 'string' && roomPeers.has(msg.peerId)) {
+                        markPeerSignalingOffline(msg.peerId);
+                        refreshRoomSignalingStatus();
                     }
                     return;
                 }
-                if (msg.type === 'peer_disconnected') return;
                 if (msg.type === 'heartbeat_ack') return;
                 if (msg.type === 'room_state') {
                     if (msg.roomId !== room || !Array.isArray(msg.peers)) return;
@@ -1665,16 +1700,18 @@ export function useP2P() {
                     if (typeof peer.peerId !== 'string') return;
                     const wasKnown = roomPeers.has(peer.peerId);
                     const nextPeer = { peerId: peer.peerId, username: typeof peer.username === 'string' ? peer.username : 'Peer',
-                        avatar: typeof peer.avatar === 'string' ? peer.avatar : undefined, supportsReconnect: peer.supportsReconnect === true };
-                    reconcileRoomPeers([...roomPeers.values(), nextPeer], false);
+                        avatar: typeof peer.avatar === 'string' ? peer.avatar : undefined,
+                        supportsReconnect: peer.supportsReconnect === true, signalingOnline: true };
+                    const otherPeers = [...roomPeers.values()].filter(item => item.peerId !== nextPeer.peerId);
+                    reconcileRoomPeers([...otherPeers, nextPeer], false);
                     setSelectedPeerIds(current => current.includes(peer.peerId as string) ? current : [...current, peer.peerId as string]);
-                    setHasPeer(true); setSignalingStatus('negotiating');
+                    setHasPeer(true);
                     if (!wasKnown) showToast(`${nextPeer.username} joined the room`, 'success');
                     return;
                 }
                 if (msg.type === 'peer_left' && typeof msg.peerId === 'string') {
                     sessions.current.get(msg.peerId)?.dispose?.(false); markRecipientUnavailable(msg.peerId);
-                    clearRecovery(msg.peerId); offering.delete(msg.peerId); roomPeers.delete(msg.peerId);
+                    clearRecovery(msg.peerId); offering.delete(msg.peerId); roomPeers.delete(msg.peerId); offlinePeers.delete(msg.peerId);
                     setMembers(current => current.filter(member => member.peerId !== msg.peerId));
                     setSelectedPeerIds(current => current.filter(peerId => peerId !== msg.peerId));
                     setHasPeer([...sessions.current.values()].some(session => session.status === 'connected'));
@@ -1728,7 +1765,7 @@ export function useP2P() {
                             supportsReconnect: (msg.fromPeer as { supportsReconnect?: unknown } | undefined)?.supportsReconnect === true,
                             connectionType: 'disconnected' as const, status: 'connecting' as const };
                         roomPeers.set(msg.fromPeerId, details);
-                        session = createPeerSession(details, linkId, onTransportLost, onTransportConnected);
+                        session = createPeerSession(details, linkId, onTransportLost, onTransportConnected, !details.supportsReconnect);
                     }
                     const peer = session?.pc; if (!session || !peer) return;
                     if (session.linkId && session.linkId !== linkId) return;
