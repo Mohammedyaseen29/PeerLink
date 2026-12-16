@@ -41,6 +41,7 @@ type RoomPeer = {
   username: string;
   avatar?: string;
   supportsReconnect: boolean;
+  signalingOnline?: boolean;
 };
 
 type RoomSession = RoomPeer & {
@@ -551,6 +552,7 @@ export class SignalingRoom extends DurableObject<Bindings> {
       username: session.username,
       ...(session.avatar ? { avatar: session.avatar } : {}),
       supportsReconnect: session.supportsReconnect,
+      signalingOnline: true,
     };
   }
 
@@ -564,7 +566,7 @@ export class SignalingRoom extends DurableObject<Bindings> {
     const present = new Set(peers.map(peer => peer.peerId));
     for (const record of this.suspended.values()) {
       if (record.expiresAt > Date.now() && record.session.roomId === roomId && record.session.peerId !== exceptPeerId && !present.has(record.session.peerId)) {
-        peers.push(this.publicPeer(record.session));
+        peers.push({ ...this.publicPeer(record.session), signalingOnline: false });
       }
     }
     return peers;

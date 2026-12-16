@@ -48,8 +48,13 @@ function fixture() {
 
 test('native socket loss reconnects the same signaling handle without a room-close callback', () => {
   const f = fixture(); f.join(); const original = f.socket;
+  assert.equal(f.socket.readyForRoomSignals, true);
   f.sockets[0].lose(); assert.deepEqual(f.closes, []); assert.equal(f.recoveries, 1);
-  f.advance(1000); f.join();
+  assert.equal(f.socket.readyForRoomSignals, false);
+  f.advance(1000); f.sockets[1].open();
+  assert.equal(f.socket.readyForRoomSignals, false, 'opening the new transport does not restore room membership');
+  f.sockets[1].receive({ type: 'joined', protocolVersion: 2 });
+  assert.equal(f.socket.readyForRoomSignals, true);
   assert.equal(f.socket, original);
   assert.deepEqual(f.sockets[1].sent[0], f.sockets[0].sent[0]);
   f.socket.close(); assert.equal(f.timers.size, 0);

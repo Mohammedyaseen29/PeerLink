@@ -366,72 +366,157 @@ export const getChunkIndices = async (fileId: string): Promise<number[]> => {
   });
 };
 
+const downloadWindow = () => window as Window & {
+  showSaveFilePicker?: (options: { suggestedName?: string }) => Promise<FileSystemFileHandle>;
+  showDirectoryPicker?: (options: { mode: 'readwrite' }) => Promise<FileSystemDirectoryHandle>;
+};
+
+async function getCompletedDownload(fileId: string): Promise<FileMetadata> {
+  const metadata = await getMetaData(fileId);
+  if (!metadata || metadata.status !== 'complete' || metadata.receivedChunks !== metadata.totalChunks ||
+      !Number.isSafeInteger(metadata.size) || metadata.size < 0) {
+    throw new Error('The saved file is missing or incomplete.');
+  }
+  return metadata;
+}
+
+async function* downloadRanges(metadata: FileMetadata) {
+  for (let start = 0; start < metadata.size; start += MAX_FILE_RANGE_BYTES) {
+    const end = Math.min(start + MAX_FILE_RANGE_BYTES, metadata.size) - 1;
+    const range = await readFileRange(metadata.fileId, metadata, start, end);
+    if (range.byteLength !== end - start + 1) throw new Error('The saved file size does not match its contents.');
+    yield range;
+  }
+}
+
+class DownloadDestinationError extends Error {
+  constructor(error: unknown) {
+    super(error instanceof Error ? error.message : 'Unable to write to the selected destination.', { cause: error });
+  }
+}
+
+async function writeToDestination(
+  handle: FileSystemFileHandle,
+  metadata: FileMetadata,
+  onProgress?: (percent: number) => void
+) {
+  let writable: FileSystemWritableFileStream;
+  try { writable = await handle.createWritable(); }
+  catch (error) { throw new DownloadDestinationError(error); }
+  try {
+    let written = 0;
+    for await (const range of downloadRanges(metadata)) {
+      try { await writable.write(range); }
+      catch (error) { throw new DownloadDestinationError(error); }
+      written += range.byteLength;
+      onProgress?.(Math.round(written / metadata.size * 100));
+    }
+    try { await writable.close(); }
+    catch (error) { throw new DownloadDestinationError(error); }
+  } catch (error) {
+    await writable.abort().catch(() => undefined);
+    throw error;
+  }
+}
+
 export const streamFileToDownload = async (
   fileId: string,
   onProgress?: (percent: number) => void,
   options: { picker?: boolean; name?: string } = {}
 ): Promise<void> => {
-  const picker = (window as unknown as { showSaveFilePicker?: (options: object) => Promise<{ createWritable: () => Promise<{ write: (data: ArrayBuffer) => Promise<void>; close: () => Promise<void>; abort: () => Promise<void> }> }> }).showSaveFilePicker;
   // Request the destination while the user's click activation is still valid.
-  const destination = picker && options.picker !== false ? picker({ suggestedName: options.name }).then(handle => handle.createWritable()) : null;
-  destination?.catch(() => undefined);
-  const metadata = await getMetaData(fileId);
-  if (!metadata || metadata.status !== 'complete') throw new Error("File is not complete");
-
-  if (destination) {
-    const writable = await destination;
+  let handle: FileSystemFileHandle | undefined;
+  if (options.picker !== false) {
     try {
-      let written = 0;
-      for (let start = 0; start < metadata.size; start += MAX_FILE_RANGE_BYTES) {
-        const end = Math.min(start + MAX_FILE_RANGE_BYTES, metadata.size) - 1;
-        const range = await readFileRange(fileId, metadata, start, end);
-        await writable.write(range);
-        written += range.byteLength;
-        onProgress?.(metadata.size ? Math.round(written / metadata.size * 100) : 100);
-      }
-      if (written !== metadata.size) throw new Error('File size mismatch');
-      await writable.close();
-    } catch (error) { await writable.abort(); throw error; }
-    return;
-  }
-  if (metadata.size > MAX_BLOB_DOWNLOAD_BYTES) {
-    await downloadWithServiceWorker(fileId, options.name || metadata.name, metadata.size, metadata.storageFormat);
-    return;
-  }
-
-  const db = await openDB();
-  const chunks: Blob[] = [];
-
-  // read chunks in order
-  for (let i = 0; i < metadata.totalChunks; i++) {
-    const tx = db.transaction(CHUNK_STORE, "readonly");
-    const store = tx.objectStore(CHUNK_STORE);
-    const req = store.get([fileId, i]);
-
-    const chunk = await new Promise<ArrayBuffer>((resolve, reject) => {
-      req.onsuccess = () => {
-        if (req.result) resolve(req.result.data);
-        else reject(new Error(`Chunk ${i} not found`));
-      };
-      req.onerror = () => reject(req.error);
-    });
-
-    chunks.push(new Blob([chunk]));
-
-    if (onProgress) {
-      onProgress(Math.round(((i + 1) / metadata.totalChunks) * 100));
+      handle = await downloadWindow().showSaveFilePicker?.({ suggestedName: options.name });
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') throw error;
     }
   }
-  
-  // create final Blob and download it
-  const blob = new Blob(chunks, {type: metadata.mimeType});
+  const metadata = await getCompletedDownload(fileId);
+  if (handle) {
+    try {
+      await writeToDestination(handle, metadata, onProgress);
+      return;
+    } catch (error) {
+      // A stale or locked destination can fail at open, write or commit. Use a
+      // browser-managed download without reusing that destination handle.
+      if (!(error instanceof DownloadDestinationError)) throw error;
+    }
+  }
+  await downloadInBrowser(metadata, options.name || metadata.name, onProgress);
+};
+
+async function downloadInBrowser(metadata: FileMetadata, name: string, onProgress?: (percent: number) => void) {
+  if (metadata.size > MAX_BLOB_DOWNLOAD_BYTES) {
+    await downloadWithServiceWorker(metadata.fileId, name, metadata.size, metadata.storageFormat);
+    return;
+  }
+  const parts: ArrayBuffer[] = [];
+  let read = 0;
+  for await (const range of downloadRanges(metadata)) {
+    parts.push(range);
+    read += range.byteLength;
+    onProgress?.(Math.round(read / metadata.size * 100));
+  }
+  const blob = new Blob(parts, { type: metadata.mimeType });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
-  a.download = metadata.name;
+  a.download = name;
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 30000);
-};
+}
+
+async function nextDownloadHandle(directory: FileSystemDirectoryHandle, name: string) {
+  const safe = name.replace(/[<>:"/\\|?*\p{Cc}]/gu, '_').replace(/[. ]+$/, '') || 'download';
+  const dot = safe.lastIndexOf('.');
+  const stem = dot > 0 ? safe.slice(0, dot) : safe;
+  const extension = dot > 0 ? safe.slice(dot) : '';
+  for (let suffix = 0; ; suffix++) {
+    const candidate = suffix ? `${stem} (${suffix})${extension}` : safe;
+    try { await directory.getFileHandle(candidate); }
+    catch (error) {
+      if (error instanceof DOMException && error.name === 'NotFoundError') {
+        return directory.getFileHandle(candidate, { create: true });
+      }
+      if (!(error instanceof DOMException) || error.name !== 'TypeMismatchError') throw error;
+    }
+  }
+}
+
+export type DownloadFailure = { fileId: string; message: string };
+
+export async function downloadSelectedFiles(
+  files: readonly FileMetadata[],
+  onFileFinished: () => void
+): Promise<DownloadFailure[]> {
+  if (files.length < 2) {
+    const file = files[0];
+    if (file) await streamFileToDownload(file.fileId, undefined, { name: file.name });
+    return [];
+  }
+  // One destination prompt for the whole selection. Other browsers use their
+  // standard download flow and may ask the user to allow multiple downloads.
+  let directory: FileSystemDirectoryHandle | undefined;
+  try { directory = await downloadWindow().showDirectoryPicker?.({ mode: 'readwrite' }); }
+  catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') throw error;
+  }
+  const failures: DownloadFailure[] = [];
+  for (const file of files) {
+    try {
+      const metadata = await getCompletedDownload(file.fileId);
+      if (directory) await writeToDestination(await nextDownloadHandle(directory, metadata.name), metadata);
+      else await downloadInBrowser(metadata, metadata.name);
+    } catch (error) {
+      failures.push({ fileId: file.fileId, message: error instanceof Error ? error.message : 'Please try again.' });
+    } finally {
+      onFileFinished();
+    }
+  }
+  return failures;
+}
 
 export async function getFilesInRoom(roomId: string): Promise<FileMetadata[]> {
   const db = await openDB();

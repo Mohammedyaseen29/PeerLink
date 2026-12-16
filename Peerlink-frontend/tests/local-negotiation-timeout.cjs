@@ -39,13 +39,14 @@ const stableWindowMs = 26_000;
     }
 
     await Promise.all(pages.map(page => page.goto(baseUrl, { waitUntil: 'domcontentloaded' })));
+    await Promise.all(pages.map(page => page.getByRole('button', { name: 'Online room' }).click()));
     const roomId = `negotiation-timeout-${Date.now()}`;
-    await pages[0].getByText('Create Room', { exact: true }).first().click();
-    await pages[0].locator('input[placeholder="Enter Room ID"]').fill(roomId);
-    await pages[0].locator('button.join-btn').click();
-    await pages[1].getByText('Join Room', { exact: true }).first().click();
-    await pages[1].locator('input[placeholder="Paste Room ID here"]').fill(roomId);
-    await pages[1].locator('button.join-btn').click();
+    await pages[0].getByRole('tab', { name: 'Create room' }).click();
+    await pages[0].locator('#room-code').fill(roomId);
+    await pages[0].getByRole('button', { name: 'Create room', exact: true }).click();
+    await pages[1].getByRole('tab', { name: 'Join room' }).click();
+    await pages[1].locator('#room-code').fill(roomId);
+    await pages[1].getByRole('button', { name: 'Join room', exact: true }).click();
 
     const pairReady = page => page.waitForFunction(
       () => document.body.innerText.includes('P2P Direct') && document.body.innerText.includes('Ready to receive'),
